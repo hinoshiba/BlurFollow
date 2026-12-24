@@ -1025,7 +1025,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         var streamID: ObjectIdentifier?
         var generation: UInt64 = 0
         var maskRevision: UInt64 = 0
-        var regions: [MaskRegion] = []
+        var masks = SharePreviewCompositor.PreparedMasks([])
         var requiresFullCover = false
         var hasRenderableConfiguration = false
         var dynamicContentBarrier = SharePreviewDynamicContentBarrier()
@@ -1087,13 +1087,14 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         minimumCompletedTextFollowFrameTime: UInt64?,
         maximumCompletedTextFollowFrameTime: UInt64?
     ) -> UInt64 {
+        let masks = SharePreviewCompositor.PreparedMasks(regions)
         stateLock.lock()
         let revision = state.maskRevision &+ 1
         state = State(
             streamID: ObjectIdentifier(stream),
             generation: generation,
             maskRevision: revision,
-            regions: regions,
+            masks: masks,
             requiresFullCover: requiresFullCover,
             hasRenderableConfiguration: hasRenderableConfiguration,
             dynamicContentBarrier: SharePreviewDynamicContentBarrier(
@@ -1122,9 +1123,10 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         minimumCompletedTextFollowFrameTime: UInt64?,
         maximumCompletedTextFollowFrameTime: UInt64?
     ) -> UInt64 {
+        let masks = SharePreviewCompositor.PreparedMasks(regions)
         stateLock.lock()
         state.maskRevision &+= 1
-        state.regions = regions
+        state.masks = masks
         state.requiresFullCover = requiresFullCover
         state.hasRenderableConfiguration = hasRenderableConfiguration
         state.dynamicContentBarrier.updateConfiguration(
@@ -1165,7 +1167,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         stateLock.lock()
         state.maskRevision &+= 1
         state.streamID = nil
-        state.regions = []
+        state.masks = SharePreviewCompositor.PreparedMasks([])
         state.requiresFullCover = false
         state.hasRenderableConfiguration = false
         state.dynamicContentBarrier.reset()
@@ -1541,7 +1543,6 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             )
         }
 
-        let enabledRegions = snapshot.regions.filter(\.isEnabled)
         let isBlocked = dynamicContentBarrierRequiresFullCover(for: snapshot)
             || SharePreviewRenderPolicy.isBlocked(
                 requiresFullCover: snapshot.requiresFullCover,
@@ -1549,12 +1550,12 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             )
         let composited: CIImage? = if isBlocked {
             nil
-        } else if enabledRegions.isEmpty {
+        } else if snapshot.masks.isEmpty {
             // A completed zero-match Text Follow scan intentionally preserves the current frame.
             source
         } else {
             SharePreviewCompositor.applyingValidated(
-                regions: enabledRegions,
+                masks: snapshot.masks,
                 to: source,
                 contentRect: contentPixelRect,
                 // contentScale maps original content points into surface points; scaleFactor maps

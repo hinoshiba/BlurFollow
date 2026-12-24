@@ -1,26 +1,38 @@
 import CoreImage
 
 enum SharePreviewCompositor {
+    /// One immutable ordering per mask revision. Frame-dependent geometry
+    /// must still be checked against the current capture surface.
+    struct PreparedMasks {
+        fileprivate let ordered: [MaskRegion]
+        var isEmpty: Bool { ordered.isEmpty }
+
+        init(_ regions: [MaskRegion]) {
+            ordered = regions.filter(\.isEnabled).sorted {
+                maskStrengthRank($0.style) < maskStrengthRank($1.style)
+            }
+        }
+    }
+
     static func applyingValidated(
         regions: [MaskRegion],
         to source: CIImage,
         contentRect: CGRect,
         appearanceScale: CGFloat = 1
     ) -> CIImage? {
-        let container = contentRect.intersection(source.extent)
-        let enabled = regions.filter(\.isEnabled)
-        guard appearanceScale.isFinite, appearanceScale > 0,
-              !enabled.isEmpty, container.width > 1, container.height > 1 else { return nil }
-        guard enabled.allSatisfy({ region in
-            let rect = region.normalizedRect.rect(in: container).intersection(container)
-            return rect.width > 1 && rect.height > 1
-        }) else { return nil }
-        return applying(
-            regions: enabled,
-            to: source,
-            contentRect: container,
-            appearanceScale: appearanceScale
-        )
+        applyingValidated(masks: PreparedMasks(regions), to: source,
+                          contentRect: contentRect, appearanceScale: appearanceScale)
+    }
+
+    static func applyingValidated(
+        masks: PreparedMasks,
+        to source: CIImage,
+        contentRect: CGRect,
+        appearanceScale: CGFloat = 1
+    ) -> CIImage? {
+        guard !masks.isEmpty else { return nil }
+        return composite(masks, to: source, contentRect: contentRect,
+                         appearanceScale: appearanceScale, requireAll: true)
     }
 
     static func applying(
@@ -29,18 +41,25 @@ enum SharePreviewCompositor {
         contentRect: CGRect? = nil,
         appearanceScale: CGFloat = 1
     ) -> CIImage {
-        let extent = source.extent
-        let container = (contentRect ?? extent).intersection(extent)
-        guard appearanceScale.isFinite, appearanceScale > 0,
-              container.width > 1, container.height > 1 else { return blocked(source) }
-        var result = source
+        composite(PreparedMasks(regions), to: source, contentRect: contentRect ?? source.extent,
+                  appearanceScale: appearanceScale, requireAll: false) ?? blocked(source)
+    }
 
-        let orderedRegions = regions.filter(\.isEnabled).sorted {
-            maskStrengthRank($0.style) < maskStrengthRank($1.style)
-        }
-        for region in orderedRegions {
+    private static func composite(
+        _ masks: PreparedMasks, to source: CIImage, contentRect: CGRect,
+        appearanceScale: CGFloat, requireAll: Bool
+    ) -> CIImage? {
+        let extent = source.extent
+        let container = contentRect.intersection(extent)
+        guard appearanceScale.isFinite, appearanceScale > 0,
+              container.width > 1, container.height > 1 else { return nil }
+        var result = source
+        for region in masks.ordered {
             let maskRect = region.normalizedRect.rect(in: container).intersection(container)
-            guard maskRect.width > 1, maskRect.height > 1 else { continue }
+            guard maskRect.width > 1, maskRect.height > 1 else {
+                if requireAll { return nil }
+                continue
+            }
             // Each effect consumes the accumulated result. Otherwise a later frost/mosaic mask
             // could reconstruct source pixels underneath an earlier redact mask where they overlap.
             let maskedImage = effectImage(
