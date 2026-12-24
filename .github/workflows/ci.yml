@@ -12,13 +12,16 @@ concurrency:
 
 jobs:
   test-and-build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Validate site, mirrored notices and Store assets
+        run: python3 StoreAssets/Scripts/validate_metadata.py --require-screenshots
 
       - name: Install pinned XcodeGen and ripgrep
         shell: bash
