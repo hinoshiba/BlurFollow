@@ -20,6 +20,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate site, mirrored notices and Store assets
+        run: python3 StoreAssets/Scripts/validate_metadata.py --require-screenshots
+
       - name: Install pinned XcodeGen and ripgrep
         shell: bash
         run: |
