@@ -45,7 +45,7 @@ service running them.
 
 | Tool/input | Audited revision or local version | License/terms | Artifact status |
 | --- | --- | --- | --- |
-| `actions/checkout` | `11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2) | Top-level MIT; upstream vendored npm notices also apply | Pinned CI action; not bundled. |
+| `actions/checkout` | `3d3c42e5aac5ba805825da76410c181273ba90b1` (v7.0.1) | Top-level MIT; upstream vendored npm notices also apply | Pinned CI action; not bundled. |
 | ripgrep | 15.2.0 with verified architecture-specific SHA-256 downloads in GitHub CI | MIT OR Unlicense upstream | Pinned CI check tool; not bundled. |
 | XcodeGen | 2.45.4 with a verified SHA-256 download in GitHub CI | MIT upstream | Pinned CI drift generator and development tool; not bundled. |
 | Apple Swift/Xcode | Swift 6.3.3 / Xcode 26.6 in the local audit | Applicable Apple/toolchain terms | Compiler/SDK input; not copied as an SDK into the app. |
@@ -55,6 +55,11 @@ the recorded ripgrep and XcodeGen versions only after verifying their digests.
 A release workflow must pin downloadable actions/tools where possible, record
 the runner image and digests, and treat the build environment as part of
 supply-chain provenance.
+
+Dependabot checks GitHub Actions and the Swift manifest daily. Routine
+version proposals wait 14 days after publication. Review action pins and
+update this inventory when accepting a change. Security updates do not
+use this delay.
 
 ## Repeatable audit
 

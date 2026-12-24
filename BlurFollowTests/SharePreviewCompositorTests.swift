@@ -3,6 +3,21 @@ import XCTest
 @testable import BlurFollow
 
 final class SharePreviewCompositorTests: XCTestCase {
+    func testPreparedMasksRevalidateGeometryOnEachFrame() throws {
+        let extent = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let source = CIImage(color: .white).cropped(to: extent)
+        var region = MaskRegion(name: "small", mode: .window,
+                                normalizedRect: UnitRect(x: 0, y: 0, width: 0.1, height: 0.1),
+                                style: .redact)
+        let masks = SharePreviewCompositor.PreparedMasks([region])
+        region.isEnabled = false
+        XCTAssertTrue(SharePreviewCompositor.PreparedMasks([region]).isEmpty)
+        XCTAssertNotNil(SharePreviewCompositor.applyingValidated(masks: masks, to: source, contentRect: extent))
+        let tiny = CGRect(x: 0, y: 0, width: 5, height: 5)
+        XCTAssertNil(SharePreviewCompositor.applyingValidated(masks: masks, to: source, contentRect: tiny))
+        XCTAssertNotNil(SharePreviewCompositor.applyingValidated(masks: masks, to: source, contentRect: extent))
+    }
+
     func testRedactChangesOnlySelectedArea() throws {
         let extent = CGRect(x: 0, y: 0, width: 100, height: 100)
         let source = CIImage(color: CIColor(red: 1, green: 0, blue: 0, alpha: 1)).cropped(to: extent)
