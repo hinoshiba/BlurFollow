@@ -537,6 +537,82 @@ final class TextFollowCoordinatorTests: XCTestCase {
         XCTAssertGreaterThan(rect.height, 0)
     }
 
+    func testDirtyFramePolicyValidatesTheEntireReportEvenAfterAnIntersection() {
+        let content = CGRect(x: 100, y: 50, width: 1_000, height: 800)
+        let hit = CGRect(x: 150, y: 100, width: 3, height: 1)
+        let unclassified = TextFollowDirtyFramePolicy.Assessment(hasAnyChange: true, isUnclassified: true)
+        for invalid in [
+            CGRect(x: CGFloat.nan, y: 30, width: 2, height: 2),
+            CGRect(x: 10, y: 45, width: -2, height: 2),
+            CGRect(x: 10, y: 45, width: 2, height: -2),
+            CGRect(x: 10, y: 45, width: 2, height: CGFloat.infinity)
+        ] {
+            XCTAssertEqual(TextFollowDirtyFramePolicy.assess(
+                dirtyRects: [hit, invalid],
+                contentPixelRect: content
+            ), unclassified)
+            XCTAssertEqual(TextFollowDirtyFramePolicy.assess(
+                dirtyRects: [invalid],
+                contentPixelRect: content
+            ), unclassified)
+        }
+    }
+
+    func testDirtyFramePolicyCannotClassifyAnInvalidContentSurfaceAsUnchanged() {
+        for invalid in [
+            CGRect(x: 10, y: 15, width: -100, height: 24),
+            CGRect(x: 10, y: 15, width: 100, height: -24),
+            CGRect(x: CGFloat.greatestFiniteMagnitude, y: 1, width: CGFloat.greatestFiniteMagnitude, height: 1),
+            CGRect(x: 10, y: 15, width: CGFloat.greatestFiniteMagnitude, height: 2)
+        ] {
+            XCTAssertEqual(TextFollowDirtyFramePolicy.assess(
+                dirtyRects: [],
+                contentPixelRect: invalid
+            ), .init(hasAnyChange: true, isUnclassified: true))
+        }
+    }
+
+    func testDirtyFramePolicyRequiresPositiveIntersectionWithinContent() {
+        let content = CGRect(x: 100, y: 50, width: 1_000, height: 800)
+        let outside = [
+            CGRect(x: 50, y: 100, width: 50, height: 20),
+            CGRect(x: 150, y: 850, width: 20, height: 20),
+            CGRect(x: 125, y: 65, width: 0, height: 50),
+            CGRect(x: 125, y: 65, width: 30, height: 0)
+        ]
+        XCTAssertEqual(TextFollowDirtyFramePolicy.assess(
+            dirtyRects: outside,
+            contentPixelRect: content
+        ), .init(hasAnyChange: false, isUnclassified: false))
+
+        let limit = TextFollowDirtyFramePolicy.maximumDirtyRectCount
+        let lastHit = CGRect(x: 99.25, y: 49.25, width: 1, height: 1)
+        let report = Array(repeating: outside[0], count: limit - 1) + [lastHit]
+        XCTAssertEqual(TextFollowDirtyFramePolicy.assess(
+            dirtyRects: report,
+            contentPixelRect: content
+        ), .init(hasAnyChange: true, isUnclassified: false))
+    }
+
+    func testDirtyFrameAssessmentMatchesUnionCoverageForOverlappingAndClippedRects() throws {
+        let content = CGRect(x: 100, y: 50, width: 1_000, height: 800)
+        for count in [0, 1, 2, 16, 64, TextFollowDirtyFramePolicy.maximumDirtyRectCount] {
+            for delta in [-2_000, -240, 0, 920, 1_500] {
+                var rects: [CGRect] = []
+                for index in 0..<count {
+                    let x = (index * 73) % 720 + delta
+                    let y = (index * 31) % 900
+                    rects.append(CGRect(x: x, y: y, width: index % 100, height: index % 60))
+                }
+                let coverage = try XCTUnwrap(TextFollowDirtyFramePolicy.coverage(of: rects, inside: content))
+                XCTAssertEqual(TextFollowDirtyFramePolicy.assess(
+                    dirtyRects: rects,
+                    contentPixelRect: content
+                ), .init(hasAnyChange: coverage > 0, isUnclassified: false))
+            }
+        }
+    }
+
     func testDirtyFrameCoverageReportsTinyChangeForPixelVerification() throws {
         let content = CGRect(x: 100, y: 50, width: 1_000, height: 800)
         let dirtyRects = [CGRect(x: 620, y: 360, width: 8, height: 28)]
@@ -1999,5 +2075,75 @@ final class TextFollowCoordinatorTests: XCTestCase {
             borderEnabled: borderEnabled,
             cornerRadius: cornerRadius
         )
+    }
+}
+
+// Keep the former exact area calculation as an independent reference for valid reports.
+private extension TextFollowDirtyFramePolicy {
+    /// Returns the exact union coverage of valid dirty rectangles clipped to captured content.
+    /// Nil means that the metadata cannot be classified safely.
+    static func coverage(
+        of dirtyRects: [CGRect]?,
+        inside contentPixelRect: CGRect
+    ) -> CGFloat? {
+        let contentValues = [
+            contentPixelRect.minX, contentPixelRect.minY,
+            contentPixelRect.width, contentPixelRect.height
+        ]
+        guard contentValues.allSatisfy(\.isFinite),
+              contentPixelRect.width > 0,
+              contentPixelRect.height > 0,
+              let dirtyRects,
+              dirtyRects.count <= maximumDirtyRectCount else { return nil }
+        guard !dirtyRects.isEmpty else { return 0 }
+
+        var clippedRects: [CGRect] = []
+        clippedRects.reserveCapacity(dirtyRects.count)
+        for dirtyRect in dirtyRects {
+            let values = [dirtyRect.minX, dirtyRect.minY, dirtyRect.width, dirtyRect.height]
+            guard values.allSatisfy(\.isFinite),
+                  dirtyRect.width >= 0,
+                  dirtyRect.height >= 0 else { return nil }
+            guard dirtyRect.width > 0, dirtyRect.height > 0 else { continue }
+
+            let clipped = dirtyRect.intersection(contentPixelRect)
+            guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { continue }
+            clippedRects.append(clipped)
+        }
+
+        guard !clippedRects.isEmpty else { return 0 }
+        let xCoordinates = Set(clippedRects.flatMap { [$0.minX, $0.maxX] }).sorted()
+        var unionArea: CGFloat = 0
+
+        for index in 0..<(xCoordinates.count - 1) {
+            let minX = xCoordinates[index]
+            let maxX = xCoordinates[index + 1]
+            let width = maxX - minX
+            guard width > 0 else { continue }
+
+            let intervals = clippedRects.compactMap { rect -> (min: CGFloat, max: CGFloat)? in
+                guard rect.minX < maxX, rect.maxX > minX else { return nil }
+                return (rect.minY, rect.maxY)
+            }.sorted {
+                if $0.min != $1.min { return $0.min < $1.min }
+                return $0.max < $1.max
+            }
+            guard var current = intervals.first else { continue }
+            var coveredHeight: CGFloat = 0
+            for interval in intervals.dropFirst() {
+                if interval.min <= current.max {
+                    current.max = max(current.max, interval.max)
+                } else {
+                    coveredHeight += current.max - current.min
+                    current = interval
+                }
+            }
+            coveredHeight += current.max - current.min
+            unionArea += width * coveredHeight
+        }
+
+        let contentArea = contentPixelRect.width * contentPixelRect.height
+        guard contentArea.isFinite, contentArea > 0, unionArea.isFinite else { return nil }
+        return min(max(unionArea / contentArea, 0), 1)
     }
 }

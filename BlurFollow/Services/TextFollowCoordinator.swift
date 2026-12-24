@@ -1411,7 +1411,7 @@ enum TextFollowFrameGeometry {
 }
 
 /// Classifies ScreenCaptureKit's damage metadata. A valid empty list proves no reported change for
-/// this callback; every nonempty, missing, or malformed report requires exact pixel verification
+/// this callback. Any intersection, missing report or malformed report requires pixel verification
 /// before it may invalidate OCR. A separate low-frequency audit guards against a dropped report.
 enum TextFollowDirtyFramePolicy {
     static let maximumDirtyRectCount = 256
@@ -1425,86 +1425,29 @@ enum TextFollowDirtyFramePolicy {
         dirtyRects: [CGRect]?,
         contentPixelRect: CGRect
     ) -> Assessment {
-        guard let coverage = coverage(
-            of: dirtyRects,
-            inside: contentPixelRect
-        ) else {
-            return Assessment(
-                hasAnyChange: true,
-                isUnclassified: true
-            )
+        let unknown = Assessment(hasAnyChange: true, isUnclassified: true)
+        guard isValid(contentPixelRect),
+              contentPixelRect.width > 0, contentPixelRect.height > 0,
+              (contentPixelRect.width * contentPixelRect.height).isFinite,
+              let dirtyRects, dirtyRects.count <= maximumDirtyRectCount else { return unknown }
+
+        // Pixel verification only needs to know whether the clipped union is nonempty.
+        // Keep validating after the first hit so a malformed tail stays unclassified.
+        var changed = false
+        for rect in dirtyRects {
+            guard isValid(rect) else { return unknown }
+            guard !changed, rect.width > 0, rect.height > 0 else { continue }
+            let clipped = rect.intersection(contentPixelRect)
+            changed = !clipped.isNull && clipped.width > 0 && clipped.height > 0
         }
-        return Assessment(
-            hasAnyChange: coverage > 0,
-            isUnclassified: false
-        )
+        return Assessment(hasAnyChange: changed, isUnclassified: false)
     }
 
-    /// Returns the exact union coverage of valid dirty rectangles clipped to captured content.
-    /// Nil means that the metadata cannot be classified safely.
-    static func coverage(
-        of dirtyRects: [CGRect]?,
-        inside contentPixelRect: CGRect
-    ) -> CGFloat? {
-        let contentValues = [
-            contentPixelRect.minX, contentPixelRect.minY,
-            contentPixelRect.width, contentPixelRect.height
-        ]
-        guard contentValues.allSatisfy(\.isFinite),
-              contentPixelRect.width > 0,
-              contentPixelRect.height > 0,
-              let dirtyRects,
-              dirtyRects.count <= maximumDirtyRectCount else { return nil }
-        guard !dirtyRects.isEmpty else { return 0 }
-
-        var clippedRects: [CGRect] = []
-        clippedRects.reserveCapacity(dirtyRects.count)
-        for dirtyRect in dirtyRects {
-            let values = [dirtyRect.minX, dirtyRect.minY, dirtyRect.width, dirtyRect.height]
-            guard values.allSatisfy(\.isFinite),
-                  dirtyRect.width >= 0,
-                  dirtyRect.height >= 0 else { return nil }
-            guard dirtyRect.width > 0, dirtyRect.height > 0 else { continue }
-
-            let clipped = dirtyRect.intersection(contentPixelRect)
-            guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { continue }
-            clippedRects.append(clipped)
-        }
-
-        guard !clippedRects.isEmpty else { return 0 }
-        let xCoordinates = Set(clippedRects.flatMap { [$0.minX, $0.maxX] }).sorted()
-        var unionArea: CGFloat = 0
-
-        for index in 0..<(xCoordinates.count - 1) {
-            let minX = xCoordinates[index]
-            let maxX = xCoordinates[index + 1]
-            let width = maxX - minX
-            guard width > 0 else { continue }
-
-            let intervals = clippedRects.compactMap { rect -> (min: CGFloat, max: CGFloat)? in
-                guard rect.minX < maxX, rect.maxX > minX else { return nil }
-                return (rect.minY, rect.maxY)
-            }.sorted {
-                if $0.min != $1.min { return $0.min < $1.min }
-                return $0.max < $1.max
-            }
-            guard var current = intervals.first else { continue }
-            var coveredHeight: CGFloat = 0
-            for interval in intervals.dropFirst() {
-                if interval.min <= current.max {
-                    current.max = max(current.max, interval.max)
-                } else {
-                    coveredHeight += current.max - current.min
-                    current = interval
-                }
-            }
-            coveredHeight += current.max - current.min
-            unionArea += width * coveredHeight
-        }
-
-        let contentArea = contentPixelRect.width * contentPixelRect.height
-        guard contentArea.isFinite, contentArea > 0, unionArea.isFinite else { return nil }
-        return min(max(unionArea / contentArea, 0), 1)
+    private static func isValid(_ rect: CGRect) -> Bool {
+        // CGRect.width and .height silently standardize negative dimensions.
+        rect.size.width >= 0 && rect.size.height >= 0
+            && rect.origin.x.isFinite && rect.origin.y.isFinite
+            && rect.maxX.isFinite && rect.maxY.isFinite
     }
 }
 
@@ -2977,7 +2920,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             // Chrome can report a nonempty dirty rectangle for an unchanged composited frame.
             // Verify every reported change against the exact content bytes so such redraws neither
             // restart Vision nor invalidate the result already in flight. A valid empty dirty list
-            // skips the per-frame hash after this generation establishes its baseline, while a
+            // skips the per-frame hash after this generation establishes its baseline, while
             // an immediate post-change settling audit and a one-second recovery audit catch an
             // omitted final WindowServer damage notification.
             let metadataReportsChange = dirtyAssessment.hasAnyChange
