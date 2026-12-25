@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import BlurFollow
 
@@ -248,6 +249,87 @@ final class GeometryModelsTests: XCTestCase {
         XCTAssertTrue(panel.update(region: region, frame: frame))
         region.borderEnabled = false
         XCTAssertTrue(panel.update(region: region, frame: frame))
+    }
+
+    @MainActor
+    func testTransparencyChangesRefreshAnOtherwiseIdenticalFrostMask() throws {
+        var reduce = false
+        var requests: [String] = []
+        var region = MaskRegion(name: "Test", mode: .display, normalizedRect: .full, style: .frost)
+        let view = MaskEffectView(region: region, reduceTransparency: { reduce }, makeFilter: { name in
+            requests.append(name)
+            return CIFilter(name: name)
+        })
+        view.frame = CGRect(x: 0, y: 0, width: 180, height: 90)
+        let material = try XCTUnwrap(view.subviews.compactMap { $0 as? NSVisualEffectView }.first)
+        XCTAssertTrue(view.update(region: region))
+        let originalRadius = view.renderedFrostBlurRadius
+        XCTAssertGreaterThan(originalRadius, 0)
+        XCTAssertFalse(material.isHidden)
+        for _ in 0..<3 {
+            reduce = true
+            XCTAssertTrue(view.update(region: region))
+            XCTAssertTrue(material.isHidden)
+            XCTAssertTrue(material.backgroundFilters.isEmpty)
+            XCTAssertEqual(view.renderedFrostBlurRadius, 0)
+            XCTAssertFalse(view.update(region: region))
+            reduce = false
+            XCTAssertTrue(view.update(region: region))
+            XCTAssertFalse(material.isHidden)
+            XCTAssertEqual(material.backgroundFilters.count, 1)
+            XCTAssertEqual(view.renderedFrostBlurRadius, originalRadius)
+            XCTAssertFalse(view.update(region: region))
+        }
+        XCTAssertEqual(requests, ["CIGaussianBlur"])
+        XCTAssertTrue(view.update(region: region, forceRedact: true))
+        reduce = true
+        XCTAssertFalse(view.update(region: region, forceRedact: true))
+        XCTAssertTrue(material.isHidden)
+        XCTAssertEqual(view.layer?.cornerRadius, 0)
+
+        region.style = .mosaic
+        XCTAssertTrue(view.update(region: region))
+        XCTAssertTrue(view.usesBackdropMosaicFilter)
+        XCTAssertFalse(material.isHidden)
+        XCTAssertEqual(requests, ["CIGaussianBlur", "CIPixellate"])
+    }
+
+    @MainActor
+    func testMissingFiltersKeepTheMaterialOffAnOpaqueSurface() throws {
+        for style in [MaskStyle.mosaic, .frost, .redact] {
+            let region = MaskRegion(
+                name: "Test", mode: .display, normalizedRect: .full, style: style,
+                strength: 0, granularity: 0.3, cornerRadius: 0
+            )
+            var requests = 0
+            let view = MaskEffectView(region: region, reduceTransparency: { false }, makeFilter: { _ in
+                requests += 1
+                return nil
+            })
+            view.frame = CGRect(x: 0, y: 0, width: 97, height: 65)
+            XCTAssertTrue(view.update(region: region))
+            XCTAssertFalse(view.update(region: region))
+            XCTAssertEqual(requests, style == .redact ? 0 : 1)
+            let material = try XCTUnwrap(view.subviews.compactMap { $0 as? NSVisualEffectView }.first)
+            XCTAssertTrue(material.isHidden)
+            XCTAssertTrue(material.backgroundFilters.isEmpty)
+            XCTAssertFalse(view.usesBackdropMosaicFilter)
+            let image = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 97, pixelsHigh: 65, bitsPerSample: 8, samplesPerPixel: 4,
+                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: image))
+            view.draw(view.bounds)
+            for y in 0..<image.pixelsHigh {
+                for x in 0..<image.pixelsWide {
+                    guard image.colorAt(x: x, y: y)?.alphaComponent == 1 else {
+                        return XCTFail("Expected opaque \(style) at \(x), \(y)")
+                    }
+                }
+            }
+        }
     }
 
     @MainActor

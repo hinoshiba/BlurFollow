@@ -85,8 +85,12 @@ the BlurFollow overlay.
 
 Desktop Mosaic transforms the actual compositor backdrop with the public Core
 Image `CIPixellate` filter. If the filter cannot be created, the overlay uses an
-opaque grid rather than intentionally leaving readable source pixels. This is a
-render-path fallback, not a claim that mosaic is irreversible redaction.
+fully opaque grid with the unfiltered backdrop and tint layers hidden. Frost
+uses the opaque cover while Reduce Transparency is enabled or the blur filter
+is unavailable. A change to the [workspace display settings](https://developer.apple.com/documentation/appkit/nsworkspace/accessibilitydisplayoptionsdidchangenotification)
+refreshes active masks even when their geometry and saved appearance are
+unchanged. These fallbacks apply to the configured shape. Rounded corners stay
+rounded and normal blur or mosaic may still leave information recognizable.
 
 ### Text Follow (Beta) path
 
