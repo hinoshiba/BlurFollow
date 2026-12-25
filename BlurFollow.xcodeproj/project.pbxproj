@@ -400,6 +400,7 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -euo pipefail\nRESOURCE_DIR=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nmkdir -p \"${RESOURCE_DIR}/Brand\" \"${RESOURCE_DIR}/Docs\"\ncp \"${SRCROOT}/LICENSE\" \"${RESOURCE_DIR}/LICENSE\"\ncp \"${SRCROOT}/NOTICE\" \"${RESOURCE_DIR}/NOTICE\"\ncp \"${SRCROOT}/THIRD_PARTY_NOTICES.md\" \"${RESOURCE_DIR}/THIRD_PARTY_NOTICES.md\"\ncp \"${SRCROOT}/TRADEMARKS.md\" \"${RESOURCE_DIR}/TRADEMARKS.md\"\ncp \"${SRCROOT}/PRIVACY.md\" \"${RESOURCE_DIR}/PRIVACY.md\"\ncp \"${SRCROOT}/DEPENDENCIES.md\" \"${RESOURCE_DIR}/DEPENDENCIES.md\"\ncp \"${SRCROOT}/SECURITY.md\" \"${RESOURCE_DIR}/SECURITY.md\"\ncp \"${SRCROOT}/Brand/PROVENANCE.md\" \"${RESOURCE_DIR}/Brand/PROVENANCE.md\"\ncp \"${SRCROOT}/Docs/RELEASE.md\" \"${RESOURCE_DIR}/Docs/RELEASE.md\"\ncp \"${SRCROOT}/Docs/THREAT_MODEL.md\" \"${RESOURCE_DIR}/Docs/THREAT_MODEL.md\"\ncp \"${SRCROOT}/Docs/COMPATIBILITY.md\" \"${RESOURCE_DIR}/Docs/COMPATIBILITY.md\"\n";
+			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
 

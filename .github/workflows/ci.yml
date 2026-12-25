@@ -20,6 +20,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check Xcode Cloud verification policy
+        run: ./ci_scripts/test.sh
+
       - name: Validate site, mirrored notices and Store assets
         run: python3 StoreAssets/Scripts/validate_metadata.py --require-screenshots
 
