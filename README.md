@@ -109,6 +109,8 @@ Settingsの「厳格な安全モード：ウインドウ全体を保護」は既
 6. 会議アプリ側のプレビューでも、範囲、スクロール後の表示、Text Followの更新を確認します。Share PreviewとText FollowのOCRは同じ選択source境界を使い、別のchild window、メニュー、シート、popoverは取り込みません。
 7. 終了時は「停止」を押すか、Share Previewウインドウを閉じます。
 
+Share PreviewでRedactを使うと、選択範囲の端が画素の途中にある場合は、その画素全体を不透明な色で覆います。保存した位置や大きさは変わりません。
+
 Share PreviewはDisplay Pinやデスクトップ上の別panelを直接取り込みません。代わりに、選択sourceへ対応するWindow PinとText Followの一時的な一致座標を同じcapture frameへ描画します。同じappのWindow Pinが選択sourceか別窓かを安全に解決できない間、または関連する有効Text Followルールが未接続、再接続待ち、接続中、認識中、失敗、source unavailable、状態と一致座標が不整合な間は、直前のframeを即座に消して全面を不透明にし、「Preview paused」と表示します。保存データの復旧警告、無効なmask座標やcapture metadata、Window Pinも関連Text Followルールもない構成も同様です。
 
 Text FollowとShare Previewは別々のcapture streamを使うため、WindowServerのframe時刻を比較します。Share Preview側の最新変更が関連ルールの最古の認識完了frameより新しい間、Preview側が関連ルールの最新認識frameまで進んでいない間、または変更情報を安全に比較できない間は、古い一致位置を合成せず全面保護を維持します。Previewの最初のsource frameでは同じ選択sourceへ新しい認識を要求し、静止画面ではidle時刻と保持中の最新sampleを使って安全条件を満たしたframeを再描画します。
