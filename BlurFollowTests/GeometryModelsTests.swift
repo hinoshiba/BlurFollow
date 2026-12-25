@@ -3,6 +3,37 @@ import XCTest
 @testable import BlurFollow
 
 final class GeometryModelsTests: XCTestCase {
+    func testDisplayMasksOnlyDefaultToPrimaryWhenNoIdentifierWasSaved() {
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let left = CGRect(x: -1920, y: 180, width: 1920, height: 1080)
+        let layout = MaskDisplayLayout(displays: [("main", primary), ("left", left)])
+        XCTAssertEqual(layout.frame(for: nil), primary)
+        XCTAssertEqual(layout.frame(for: "main"), primary)
+        XCTAssertEqual(layout.frame(for: "left"), left)
+        XCTAssertNil(layout.frame(for: "missing"))
+        XCTAssertNil(layout.frame(for: ""))
+    }
+
+    func testDisplayLayoutFollowsDisconnectAndRearrangementBetweenRefreshes() {
+        let original = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let moved = CGRect(x: 1920, y: -480, width: 900, height: 1440)
+        let layout = MaskDisplayLayout(displays: [("screen", original)])
+        let disconnected = MaskDisplayLayout(displays: [])
+        let rearranged = MaskDisplayLayout(displays: [("other", original), ("screen", moved)])
+        XCTAssertEqual(layout.frame(for: "screen"), original)
+        XCTAssertNil(disconnected.frame(for: "screen"))
+        XCTAssertNil(disconnected.frame(for: nil))
+        XCTAssertEqual(rearranged.frame(for: "screen"), moved)
+        XCTAssertEqual(rearranged.frame(for: nil), original)
+    }
+
+    func testDisplayLayoutKeepsFirstMatchForDuplicateFallbackNames() {
+        let first = CGRect(x: -1600, y: 0, width: 1600, height: 900)
+        let second = CGRect(x: 1920, y: 0, width: 1600, height: 900)
+        let layout = MaskDisplayLayout(displays: [("same", first), ("same", second)])
+        XCTAssertEqual(layout.frame(for: "same"), first)
+    }
+
     func testUnitRectRoundTrip() {
         let container = CGRect(x: -1440, y: 200, width: 1440, height: 900)
         let source = CGRect(x: -1190, y: 380, width: 420, height: 160)

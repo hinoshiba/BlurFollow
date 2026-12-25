@@ -114,6 +114,22 @@ enum ScreenCoordinates {
     }
 }
 
+/// A frame lookup for one overlay refresh. The first display is the
+/// primary, but only a mask without a saved identifier may default to it.
+struct MaskDisplayLayout {
+    let displays: [(identifier: String, frame: CGRect)]
+
+    @MainActor
+    static func current() -> Self {
+        Self(displays: NSScreen.screens.map { ($0.blurFollowIdentifier, $0.frame) })
+    }
+
+    func frame(for identifier: String?) -> CGRect? {
+        guard let identifier else { return displays.first?.frame }
+        return displays.first { $0.identifier == identifier }?.frame
+    }
+}
+
 extension NSScreen {
     var blurFollowIdentifier: String {
         guard
@@ -123,11 +139,6 @@ extension NSScreen {
             return localizedName
         }
         return CFUUIDCreateString(nil, uuid) as String
-    }
-
-    static func blurFollowScreen(identifier: String?) -> NSScreen? {
-        guard let identifier else { return screens.first }
-        return screens.first { $0.blurFollowIdentifier == identifier } ?? screens.first
     }
 
     static func bestMatch(for rect: CGRect) -> NSScreen? {
