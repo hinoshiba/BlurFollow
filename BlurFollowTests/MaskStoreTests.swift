@@ -393,6 +393,71 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertTrue(store.textRules.isEmpty)
     }
 
+    func testSliderEditsUseCurrentValuesAndPublishOnlyTheChangedDefinition() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        let first = try XCTUnwrap(store.add(makeDisplayRegion(index: 0), hasUnlimitedAccess: true))
+        var target = try XCTUnwrap(store.add(makeWindowRegion(index: 1), hasUnlimitedAccess: true))
+        var rule = try XCTUnwrap(store.addTextRule(makeTextRule(index: 2), hasUnlimitedAccess: true))
+        let saved = try Data(contentsOf: url)
+        var maskChanges = 0
+        var ruleChanges = 0
+        let masks = store.$regions.dropFirst().sink { _ in maskChanges += 1 }
+        let rules = store.$textRules.dropFirst().sink { _ in ruleChanges += 1 }
+        defer { masks.cancel(); rules.cancel() }
+
+        target.strength = 0.34
+        target.granularity = 0.56
+        rule.strength = 0.24
+        rule.granularity = 0.46
+        rule.padding = 23
+        rule.cornerRadius = 13
+        for _ in 0..<2 {
+            store.updateLive(\.strength, for: target.id, to: target.strength)
+            store.updateLive(\.granularity, for: target.id, to: target.granularity)
+            store.updateTextRuleLive(\.strength, for: rule.id, to: rule.strength)
+            store.updateTextRuleLive(\.granularity, for: rule.id, to: rule.granularity)
+            store.updateTextRuleLive(\.padding, for: rule.id, to: rule.padding)
+            store.updateTextRuleLive(\.cornerRadius, for: rule.id, to: rule.cornerRadius)
+        }
+        store.updateLive(\.strength, for: rule.id, to: 0.91)
+        store.updateTextRuleLive(\.padding, for: target.id, to: 15)
+        store.updateTextRuleLive(\.padding, for: rule.id, to: .infinity)
+        store.updateLive(\.strength, for: target.id, to: .nan)
+
+        XCTAssertEqual(maskChanges, 2)
+        XCTAssertEqual(ruleChanges, 4)
+        XCTAssertEqual(store.regions, [first, target])
+        XCTAssertEqual(store.textRules, [rule])
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        store.flushPersistence()
+        XCTAssertEqual(try Data(contentsOf: url), try store.exportData())
+    }
+
+    func testSliderBindingsCannotRecreateDeletedMasksOrChangeTheirNeighbors() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        let first = try XCTUnwrap(store.add(makeDisplayRegion(index: 0), hasUnlimitedAccess: true))
+        let last = try XCTUnwrap(store.add(makeWindowRegion(index: 1), hasUnlimitedAccess: true))
+        let rule = try XCTUnwrap(store.addTextRule(makeTextRule(index: 0), hasUnlimitedAccess: true))
+        store.updateLive(\.strength, for: first.id, to: 0.5)
+        store.remove(id: first.id)
+        store.removeTextRule(id: rule.id)
+        let saved = try Data(contentsOf: url)
+        store.updateLive(\.strength, for: first.id, to: 0.4)
+        store.updateTextRuleLive(\.cornerRadius, for: rule.id, to: 12)
+        store.flushPersistence()
+        XCTAssertEqual(store.regions, [last])
+        XCTAssertTrue(store.textRules.isEmpty)
+        XCTAssertEqual(store.planUsage, MaskPlanUsage(windowMaskCount: 1))
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+    }
+
     func testLiveTextEditsStillRejectInvalidChanges() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

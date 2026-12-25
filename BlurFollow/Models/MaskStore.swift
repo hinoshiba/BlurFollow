@@ -151,9 +151,18 @@ final class MaskStore: ObservableObject {
     }
 
     var planUsage: MaskPlanUsage {
-        MaskPlanUsage(
-            displayMaskCount: regions.lazy.filter { $0.mode == .display }.count,
-            windowMaskCount: regions.lazy.filter { $0.mode == .window }.count,
+        var displays = 0
+        var windows = 0
+        let masks = regions
+        for index in masks.indices {
+            switch masks[index].mode {
+            case .display: displays += 1
+            case .window: windows += 1
+            }
+        }
+        return MaskPlanUsage(
+            displayMaskCount: displays,
+            windowMaskCount: windows,
             textFollowRuleCount: textRules.count
         )
     }
@@ -207,23 +216,47 @@ final class MaskStore: ObservableObject {
     }
 
     func updateTextRuleLive(_ rule: TextFollowRule) {
-        guard let index = textRules.firstIndex(where: { $0.id == rule.id }),
-              textRules[index] != rule,
-              (try? Self.validate(rule, previous: textRules[index])) != nil else { return }
+        editLiveRule(rule.id) { $0 = rule }
+    }
+
+    /// Apply slider changes to the latest definition, even if the view's
+    /// original value predates another control's edit or a deletion.
+    func updateTextRuleLive(_ key: WritableKeyPath<TextFollowRule, Double>, for id: UUID, to value: Double) {
+        editLiveRule(id) { $0[keyPath: key] = value }
+    }
+
+    private func editLiveRule(_ id: UUID, change: (inout TextFollowRule) -> Void) {
+        var rules = textRules
+        guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
+        var rule = rules[index]
+        change(&rule)
+        guard rule != rules[index],
+              (try? Self.validate(rule, previous: rules[index])) != nil else { return }
+        rules[index] = rule
         isApplyingLiveCollectionUpdate = true
-        textRules[index] = rule
+        textRules = rules
         isApplyingLiveCollectionUpdate = false
         schedulePersistence()
     }
 
     /// Publishes a high-frequency visual edit immediately while coalescing only its disk write.
-    /// Use this for continuous controls such as Strength and granularity; discrete mutations keep
-    /// using `update`.
     func updateLive(_ region: MaskRegion) {
-        guard let index = regions.firstIndex(where: { $0.id == region.id }),
-              regions[index] != region, validateEdit(region) else { return }
+        editLiveRegion(region.id) { $0 = region }
+    }
+
+    func updateLive(_ key: WritableKeyPath<MaskRegion, Double>, for id: UUID, to value: Double) {
+        editLiveRegion(id) { $0[keyPath: key] = value }
+    }
+
+    private func editLiveRegion(_ id: UUID, change: (inout MaskRegion) -> Void) {
+        var masks = regions
+        guard let index = masks.firstIndex(where: { $0.id == id }) else { return }
+        var region = masks[index]
+        change(&region)
+        guard region != masks[index], validateEdit(region) else { return }
+        masks[index] = region
         isApplyingLiveCollectionUpdate = true
-        regions[index] = region
+        regions = masks
         isApplyingLiveCollectionUpdate = false
         schedulePersistence()
     }
