@@ -190,6 +190,9 @@ final class OverlayCoordinator: ObservableObject {
         // Query each distinct WindowServer ID at most once per tick.
         let anchors = refreshState.windowAnchors
         let trackedWindowFrames = anchors.isEmpty ? [:] : tracker.frames(for: anchors)
+        // Resolve each connected display once, and only for display masks.
+        // Never carry screen identifiers or coordinates over to a later tick.
+        lazy var displays = MaskDisplayLayout.current()
         for region in refreshState.activeRegions {
             let panel = panels[region.id] ?? {
                 let panel = MaskOverlayPanel(region: region)
@@ -202,10 +205,7 @@ final class OverlayCoordinator: ObservableObject {
 
             switch region.mode {
             case .display:
-                guard
-                    let screen = NSScreen.blurFollowScreen(identifier: region.displayIdentifier),
-                    screen.blurFollowIdentifier == region.displayIdentifier || region.displayIdentifier == nil
-                else {
+                guard let displayFrame = displays.frame(for: region.displayIdentifier) else {
                     if editingRegionID == region.id { endEditing() }
                     panel.hideIfNeeded()
                     store.setTrackingState(.unavailable, for: region.id)
@@ -213,9 +213,9 @@ final class OverlayCoordinator: ObservableObject {
                 }
                 panel.update(
                     region: region,
-                    frame: region.normalizedRect.rect(in: screen.frame),
+                    frame: region.normalizedRect.rect(in: displayFrame),
                     isEditing: editingRegionID == region.id,
-                    movementBounds: screen.frame
+                    movementBounds: displayFrame
                 )
                 panel.showIfNeeded()
                 store.setTrackingState(.positionKnown, for: region.id)
@@ -283,11 +283,7 @@ final class OverlayCoordinator: ObservableObject {
     private func currentContainer(for region: MaskRegion) -> CGRect? {
         switch region.mode {
         case .display:
-            guard
-                let screen = NSScreen.blurFollowScreen(identifier: region.displayIdentifier),
-                screen.blurFollowIdentifier == region.displayIdentifier || region.displayIdentifier == nil
-            else { return nil }
-            return screen.frame
+            return MaskDisplayLayout.current().frame(for: region.displayIdentifier)
         case .window:
             guard let tracked = tracker.frame(for: region), tracked.isOnScreen else { return nil }
             return tracked.appKitFrame
