@@ -1,6 +1,28 @@
 import SwiftUI
 
+#if DEBUG && !SWIFT_PACKAGE
+/// Xcode injects the unit test bundle into the app process. Decide before
+/// constructing the SwiftUI app, which opens the user's mask store and
+/// creates the screen tracking and purchase services in its initializer.
 @main
+@MainActor
+enum BlurFollowDebugEntry {
+    static func main() {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            app.run()
+            return
+        }
+        BlurFollowApp.main()
+    }
+}
+#endif
+
+#if !DEBUG || SWIFT_PACKAGE
+@main
+#endif
 struct BlurFollowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: MaskStore
