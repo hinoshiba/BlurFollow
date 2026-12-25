@@ -431,7 +431,12 @@ This behavior reduces the chance of showing an unexpected raw or stale frame
 inside BlurFollow, but it is not a content guarantee. The visible state is
 “Preview paused,” accompanied by the reason and a recovery action.
 
-An idle heartbeat indicates that ScreenCaptureKit considers the source unchanged. The last composited frame may remain during current idle heartbeats. If neither a valid frame nor idle heartbeat arrives for 1.25 seconds, the preview is cleared.
+A complete capture starts a 1.25-second deadline on a continuous clock. Rendering,
+delivery to the UI and applying a new mask to the same sample do not restart it.
+An idle heartbeat indicates that ScreenCaptureKit considers that sample unchanged.
+It may extend the deadline only while the sample is still current. After expiry,
+the preview clears and waits for a new complete capture. A single task watches
+the displayed frame and stops when the frame is cleared.
 
 ### User confirmation
 

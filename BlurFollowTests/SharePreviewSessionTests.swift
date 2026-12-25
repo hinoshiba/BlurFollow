@@ -97,7 +97,39 @@ final class SharePreviewSessionTests: XCTestCase {
         XCTAssertNil(slot.take())
     }
 
-    func testHeartbeatCannotReplacePendingClearDelivery() async throws {
+    func testFrameDeadlineUsesCaptureTimeAndIdleCannotRestoreExpiredPixels() {
+        let start = ContinuousClock.now
+        let frame = SharePreviewFrameFreshness(at: start)
+        let deadline = start.advanced(by: .milliseconds(1_250))
+        XCTAssertEqual(frame.deadline, deadline)
+        XCTAssertTrue(frame.isCurrent(at: deadline.advanced(by: .nanoseconds(-1))))
+        XCTAssertFalse(frame.isCurrent(at: deadline))
+        XCTAssertFalse(frame.observeIdle(at: deadline))
+        XCTAssertFalse(frame.observeIdle(at: start.advanced(by: .seconds(10))))
+        XCTAssertEqual(frame.deadline, deadline)
+    }
+
+    func testIdleExtendsOnlyTheCurrentCaptureWhileItRemainsFresh() {
+        let start = ContinuousClock.now
+        let first = SharePreviewFrameFreshness(at: start)
+        let second = SharePreviewFrameFreshness(at: start.advanced(by: .milliseconds(100)))
+        for tick in 1...100 {
+            let now = start.advanced(by: .seconds(tick))
+            XCTAssertTrue(second.observeIdle(at: now))
+            XCTAssertEqual(second.deadline, now.advanced(by: .milliseconds(1_250)))
+        }
+        XCTAssertFalse(first.isCurrent(at: start.advanced(by: .seconds(100))))
+        XCTAssertFalse(second.isCurrent(at: start.advanced(by: .seconds(102))))
+    }
+
+    private func syntheticFrame() throws -> CGImage {
+        try XCTUnwrap(CGContext(
+            data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )?.makeImage())
+    }
+
+    func testIdleCannotReplacePendingClearDelivery() async throws {
         let processor = SharePreviewFrameProcessor()
         let delivered = expectation(description: "visual delivery wins")
         var received: [String] = []
@@ -105,20 +137,46 @@ final class SharePreviewSessionTests: XCTestCase {
             switch delivery {
             case .clear:
                 received.append("clear")
-            case .heartbeat:
-                received.append("heartbeat")
             case .frame:
                 received.append("frame")
             }
             delivered.fulfill()
         }
 
+        let image = try syntheticFrame()
+        let frame = SharePreviewFrameFreshness()
+        processor.enqueue(.frame(image, generation: 1, maskRevision: 1, isBlocked: false, freshness: frame))
         processor.enqueue(.clear(generation: 1, maskRevision: 1))
-        processor.enqueue(.heartbeat(generation: 1, maskRevision: 1))
+        frame.observeIdle()
 
         await fulfillment(of: [delivered], timeout: 1)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(received, ["clear"])
+    }
+
+    func testDeactivationDropsQueuedPixelsBeforeMainActorDelivery() async throws {
+        let processor = SharePreviewFrameProcessor()
+        let delivered = expectation(description: "only the new generation arrives")
+        var revisions: [UInt64] = []
+        processor.onDelivery = { delivery in
+            if case .clear(let generation, _) = delivery {
+                revisions.append(generation)
+                delivered.fulfill()
+            }
+        }
+        let image = try syntheticFrame()
+        weak var oldFrame: SharePreviewFrameFreshness?
+        autoreleasepool {
+            let frame = SharePreviewFrameFreshness()
+            oldFrame = frame
+            processor.enqueue(.frame(image, generation: 1, maskRevision: 1, isBlocked: false, freshness: frame))
+        }
+        XCTAssertNotNil(oldFrame)
+        processor.deactivate()
+        XCTAssertNil(oldFrame)
+        processor.enqueue(.clear(generation: 2, maskRevision: 2))
+        await fulfillment(of: [delivered], timeout: 1)
+        XCTAssertEqual(revisions, [2])
     }
 
     func testCompletedZeroMatchTextFollowConfigurationDoesNotCoverFrame() {
