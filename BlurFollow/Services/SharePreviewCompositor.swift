@@ -69,13 +69,19 @@ enum SharePreviewCompositor {
                 extent: extent,
                 appearanceScale: appearanceScale
             )
+            if region.style == .redact {
+                // Redact is opaque even on fractional selections. Cover every
+                // touched pixel instead of blending through a soft mask edge.
+                // Keep the subpixel rejection above and validate later regions.
+                let coverage = maskRect.integral.intersection(extent)
+                result = coverage == extent
+                    ? maskedImage
+                    : maskedImage.cropped(to: coverage).composited(over: result)
+                continue
+            }
             let mask = roundedMask(
                 rect: maskRect,
-                // Redact is the opaque fail-safe style. Preserve its full saved rectangle so
-                // source pixels can never remain visible in rounded corners.
-                cornerRadius: region.style == .redact
-                    ? 0
-                    : CGFloat(region.cornerRadius) * appearanceScale,
+                cornerRadius: CGFloat(region.cornerRadius) * appearanceScale,
                 extent: extent
             )
             result = maskedImage.applyingFilter(
@@ -85,7 +91,7 @@ enum SharePreviewCompositor {
                     kCIInputMaskImageKey: mask
                 ]
             )
-            if region.style != .redact && region.borderEnabled {
+            if region.borderEnabled {
                 result = applyingBorder(
                     to: result,
                     region: region,
@@ -122,13 +128,16 @@ enum SharePreviewCompositor {
             width: maskRect.width / appearanceScale,
             height: maskRect.height / appearanceScale
         )
-        let parameters = MaskVisualParameters.resolve(
-            strength: region.strength,
-            granularity: region.granularity,
-            maskSize: logicalMaskSize
-        )
+        func visualParameters() -> MaskVisualParameters {
+            MaskVisualParameters.resolve(
+                strength: region.strength,
+                granularity: region.granularity,
+                maskSize: logicalMaskSize
+            )
+        }
         switch region.style {
         case .frost:
+            let parameters = visualParameters()
             let blurred = source
                 .clampedToExtent()
                 .applyingFilter(
@@ -148,6 +157,7 @@ enum SharePreviewCompositor {
                 extent: extent
             )
         case .mosaic:
+            let parameters = visualParameters()
             let pixelated = source.applyingFilter(
                 "CIPixellate",
                 parameters: [
@@ -164,8 +174,7 @@ enum SharePreviewCompositor {
                 extent: extent
             )
         case .redact:
-            return CIImage(color: CIColor(red: 0.035, green: 0.04, blue: 0.07, alpha: 1))
-                .cropped(to: extent)
+            return blocked(source)
         }
     }
 

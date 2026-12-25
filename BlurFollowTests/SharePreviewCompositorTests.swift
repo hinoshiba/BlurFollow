@@ -48,6 +48,38 @@ final class SharePreviewCompositorTests: XCTestCase {
         XCTAssertLessThan(center.blue, 30)
     }
 
+    func testOpaqueCoverIncludesEveryTouchedPixelAndStopsAtItsOuterEdge() throws {
+        let extent = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let content = CGRect(x: 16, y: 16, width: 32, height: 32)
+        // Both axes run from 23.75 to 40.25 in the source pixel grid.
+        let region = MaskRegion(
+            name: "fractional", mode: .window,
+            normalizedRect: UnitRect(x: 7.75 / 32, y: 7.75 / 32, width: 16.5 / 32, height: 16.5 / 32),
+            style: .redact, strength: 0, borderEnabled: true, cornerRadius: 40
+        )
+        let masks = SharePreviewCompositor.PreparedMasks([region])
+        for color in [CIColor.white, .clear] {
+            let source = CIImage(color: color).cropped(to: extent)
+            let output = try XCTUnwrap(SharePreviewCompositor.applyingValidated(
+                masks: masks, to: source, contentRect: content, appearanceScale: 2
+            ))
+            XCTAssertEqual(output.extent, extent)
+            let image = try render(output, extent: extent)
+            for y in [22, 23, 32, 40, 41] {
+                for x in [22, 23, 32, 40, 41] {
+                    let value = try pixel(at: CGPoint(x: x, y: y), in: image)
+                    if (23...40).contains(x) && (23...40).contains(y) {
+                        XCTAssertEqual(value.alpha, 255)
+                        XCTAssertLessThan(max(value.red, value.green, value.blue), 30)
+                    } else {
+                        XCTAssertEqual(value.alpha, color.alpha == 0 ? 0 : 255)
+                        if color.alpha > 0 { XCTAssertGreaterThan(value.red, 240) }
+                    }
+                }
+            }
+        }
+    }
+
     func testDisabledRegionDoesNotAlterFrame() throws {
         let extent = CGRect(x: 0, y: 0, width: 20, height: 20)
         let source = CIImage(color: CIColor(red: 0, green: 1, blue: 0, alpha: 1)).cropped(to: extent)
@@ -168,6 +200,13 @@ final class SharePreviewCompositorTests: XCTestCase {
                 to: source,
                 contentRect: extent
             )
+        )
+        let full = MaskRegion(name: "full", mode: .window, normalizedRect: .full, style: .redact)
+        XCTAssertNil(
+            SharePreviewCompositor.applyingValidated(
+                regions: [full, tiny], to: source, contentRect: extent
+            ),
+            "A full cover must not bypass validation of subsequent masks"
         )
     }
 
