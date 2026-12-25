@@ -393,7 +393,7 @@ final class TextFollowCoordinatorTests: XCTestCase {
 
     func testGeometryMapsVisionLowerLeftBoxThroughCaptureContentRect() throws {
         let matcher = try TextPatternMatcher(mode: .exact, pattern: "secret")
-        let rects = TextFollowFrameGeometry.matchingNormalizedRects(
+        let rects = try XCTUnwrap(TextFollowFrameGeometry.matchingNormalizedRects(
             blocks: [TextFollowRecognizedBlock(
                 candidates: ["secret"],
                 normalizedBoundingBox: CGRect(x: 0.30, y: 0.20, width: 0.10, height: 0.20)
@@ -402,7 +402,7 @@ final class TextFollowCoordinatorTests: XCTestCase {
             imageSize: CGSize(width: 200, height: 100),
             contentPixelRect: CGRect(x: 50, y: 0, width: 100, height: 100),
             paddingPixels: 0
-        )
+        ))
 
         let rect = try XCTUnwrap(rects.first)
         XCTAssertEqual(rects.count, 1)
@@ -429,13 +429,13 @@ final class TextFollowCoordinatorTests: XCTestCase {
             )
         ]
 
-        let rects = TextFollowFrameGeometry.matchingNormalizedRects(
+        let rects = try XCTUnwrap(TextFollowFrameGeometry.matchingNormalizedRects(
             blocks: blocks,
             matcher: matcher,
             imageSize: CGSize(width: 1_000, height: 800),
             contentPixelRect: CGRect(x: 0, y: 0, width: 1_000, height: 800),
             paddingPixels: 0
-        )
+        ))
 
         XCTAssertEqual(rects.count, 2)
         XCTAssertEqual(rects[0].x, 0.05, accuracy: 0.000_001)
@@ -449,13 +449,13 @@ final class TextFollowCoordinatorTests: XCTestCase {
             normalizedBoundingBox: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1)
         )
 
-        let rects = TextFollowFrameGeometry.matchingNormalizedRects(
+        let rects = try XCTUnwrap(TextFollowFrameGeometry.matchingNormalizedRects(
             blocks: [block],
             matcher: matcher,
             imageSize: CGSize(width: 500, height: 400),
             contentPixelRect: CGRect(x: 0, y: 0, width: 500, height: 400),
             paddingPixels: 0
-        )
+        ))
 
         XCTAssertEqual(rects.count, 1)
     }
@@ -470,13 +470,13 @@ final class TextFollowCoordinatorTests: XCTestCase {
             normalizedBoundingBox: CGRect(x: 0.2, y: 0.3, width: 0.4, height: 0.1)
         )
 
-        let rects = TextFollowFrameGeometry.matchingNormalizedRects(
+        let rects = try XCTUnwrap(TextFollowFrameGeometry.matchingNormalizedRects(
             blocks: [block],
             matcher: matcher,
             imageSize: CGSize(width: 500, height: 400),
             contentPixelRect: CGRect(x: 0, y: 0, width: 500, height: 400),
             paddingPixels: 0
-        )
+        ))
 
         XCTAssertEqual(rects.count, 1)
     }
@@ -503,7 +503,7 @@ final class TextFollowCoordinatorTests: XCTestCase {
     func testDuplicateVisionObservationsWithSameGeometryAreDeduplicated() throws {
         let matcher = try TextPatternMatcher(mode: .exact, pattern: "same")
         let box = CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.1)
-        let rects = TextFollowFrameGeometry.matchingNormalizedRects(
+        let rects = try XCTUnwrap(TextFollowFrameGeometry.matchingNormalizedRects(
             blocks: [
                 TextFollowRecognizedBlock(candidates: ["same"], normalizedBoundingBox: box),
                 TextFollowRecognizedBlock(candidates: ["same"], normalizedBoundingBox: box)
@@ -512,14 +512,96 @@ final class TextFollowCoordinatorTests: XCTestCase {
             imageSize: CGSize(width: 500, height: 400),
             contentPixelRect: CGRect(x: 0, y: 0, width: 500, height: 400),
             paddingPixels: 0
-        )
+        ))
 
         XCTAssertEqual(rects.count, 1)
     }
 
+    func testUnusableMatchedGeometryInvalidatesTheEntireResult() throws {
+        let matcher = try TextPatternMatcher(mode: .exact, pattern: "matched")
+        let valid = CGRect(x: 0.25, y: 0.5, width: 0.2, height: 0.1)
+        let content = CGRect(x: 0, y: 0, width: 800, height: 400)
+        func scan(
+            _ rect: CGRect, matching: Bool = true,
+            bounds: CGRect = CGRect(x: 0, y: 0, width: 800, height: 400), padding: CGFloat = 4
+        ) -> [UnitRect]? {
+            TextFollowFrameGeometry.matchingNormalizedRects(
+                blocks: [
+                    TextFollowRecognizedBlock(candidates: ["matched"], normalizedBoundingBox: valid),
+                    TextFollowRecognizedBlock(candidates: [matching ? "matched" : "other"],
+                                              normalizedBoundingBox: rect)
+                ],
+                matcher: matcher,
+                imageSize: content.size,
+                contentPixelRect: bounds,
+                paddingPixels: padding,
+                regexDeadlineUptimeNanoseconds: .max
+            )
+        }
+        for invalid in [
+            CGRect(x: CGFloat.nan, y: 0.2, width: 0.4, height: 0.2),
+            CGRect(x: 0.3, y: 0.2, width: CGFloat.infinity, height: 0.1),
+            CGRect(x: 0.3, y: 0.2, width: 0.1, height: 0),
+            CGRect(x: 0.3, y: 0.2, width: -0.1, height: 0.1),
+            CGRect(x: CGFloat.greatestFiniteMagnitude, y: 0.2, width: 0.1, height: 0.1)
+        ] {
+            XCTAssertNil(scan(invalid), "Never publish a partial set of matched rectangles")
+            XCTAssertEqual(scan(invalid, matching: false)?.count, 1)
+        }
+        XCTAssertNil(scan(valid, bounds: .null))
+        XCTAssertNil(scan(valid, padding: .nan))
+        XCTAssertNil(scan(valid, padding: .greatestFiniteMagnitude))
+        // A valid observation wholly outside the selected content is harmless.
+        XCTAssertEqual(scan(valid, bounds: CGRect(x: 0, y: 0, width: 80, height: 40)), [])
+    }
+
+    func testDenseTextPreservesOrderAndTheHalfPixelDuplicateRule() throws {
+        let size = CGSize(width: 2_048, height: 1_024)
+        let content = CGRect(origin: .zero, size: size)
+        var blocks: [TextFollowRecognizedBlock] = []
+        var expected: [UnitRect] = []
+        func add(_ rect: CGRect, unique: Bool) {
+            let block = TextFollowRecognizedBlock(
+                candidates: ["other", "keep"],
+                normalizedBoundingBox: CGRect(
+                    x: rect.minX / size.width, y: rect.minY / size.height,
+                    width: rect.width / size.width, height: rect.height / size.height
+                )
+            )
+            blocks.append(block)
+            if unique { expected.append(UnitRect(rect: rect, in: content)) }
+        }
+        for row in (0..<12).reversed() {
+            for column in 0..<24 {
+                let box = CGRect(x: CGFloat(32 * column) + 5.75, y: CGFloat(32 * row) + 11.75,
+                                 width: 20, height: 8)
+                add(box, unique: true)
+                add(box.offsetBy(dx: 0.5, dy: 0.5), unique: false)
+                add(box.offsetBy(dx: -0.5, dy: -0.5), unique: false)
+                // Both center coordinates cross a cell boundary by the
+                // maximum displacement permitted by the four tolerances.
+                add(CGRect(x: box.minX + 0.5, y: box.minY + 0.5,
+                           width: box.width + 0.5, height: box.height + 0.5), unique: false)
+                // A duplicate of a discarded observation can be distinct from
+                // the retained one. Do not merge a transitive chain.
+                add(box.offsetBy(dx: 0.625, dy: 0), unique: true)
+                add(box.insetBy(dx: 0, dy: -0.375), unique: true)
+            }
+        }
+        // Revisit observations that were accepted before the index was built.
+        blocks.append(contentsOf: blocks.prefix(64))
+        let result = TextFollowFrameGeometry.matchingNormalizedRects(
+            blocks: blocks, matcher: try TextPatternMatcher(mode: .exact, pattern: "keep"),
+            imageSize: size, contentPixelRect: content, paddingPixels: 0,
+            regexDeadlineUptimeNanoseconds: .max
+        )
+        XCTAssertEqual(result?.count, expected.count)
+        XCTAssertTrue(result == expected, "Preserve input order and separate overlapping observations")
+    }
+
     func testGeometryClampsPaddingToCapturedContent() throws {
         let matcher = try TextPatternMatcher(mode: .exact, pattern: "edge")
-        let rects = TextFollowFrameGeometry.matchingNormalizedRects(
+        let rects = try XCTUnwrap(TextFollowFrameGeometry.matchingNormalizedRects(
             blocks: [TextFollowRecognizedBlock(
                 candidates: ["edge"],
                 normalizedBoundingBox: CGRect(x: 0.24, y: 0.02, width: 0.04, height: 0.08)
@@ -528,7 +610,7 @@ final class TextFollowCoordinatorTests: XCTestCase {
             imageSize: CGSize(width: 400, height: 200),
             contentPixelRect: CGRect(x: 100, y: 0, width: 200, height: 200),
             paddingPixels: 20
-        )
+        ))
 
         let rect = try XCTUnwrap(rects.first)
         XCTAssertEqual(rect.x, 0, accuracy: 0.000_001)

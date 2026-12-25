@@ -1316,47 +1316,24 @@ enum TextFollowFrameGeometry {
     /// is exhausted, recognition fails closed instead of publishing an incomplete empty match set.
     static let frameRegexExecutionLimitNanoseconds: UInt64 = 50_000_000
 
-    static func matchingNormalizedRects(
-        blocks: [TextFollowRecognizedBlock],
-        matcher: TextPatternMatcher,
-        imageSize: CGSize,
-        contentPixelRect: CGRect,
-        paddingPixels: CGFloat
-    ) -> [UnitRect] {
-        matchingNormalizedRects(
-            blocks: blocks,
-            matcher: matcher,
-            imageSize: imageSize,
-            contentPixelRect: contentPixelRect,
-            paddingPixels: paddingPixels,
-            regexDeadlineUptimeNanoseconds: TextPatternMatcher.deadline(
-                afterNanoseconds: TextPatternMatcher.defaultExecutionLimitNanoseconds
-            )
-        ) ?? []
-    }
-
-    /// Returns nil when regex evaluation exceeds its caller-owned deadline. A nil result must be
-    /// treated as a failed scan, never as a completed frame containing no sensitive text.
+    /// An unavailable result must keep the preview covered. A successful
+    /// empty scan is reserved for a usable frame with no applicable matches.
     static func matchingNormalizedRects(
         blocks: [TextFollowRecognizedBlock],
         matcher: TextPatternMatcher,
         imageSize: CGSize,
         contentPixelRect: CGRect,
         paddingPixels: CGFloat,
-        regexDeadlineUptimeNanoseconds: UInt64
+        regexDeadlineUptimeNanoseconds: UInt64 = TextPatternMatcher.deadline(
+            afterNanoseconds: TextPatternMatcher.defaultExecutionLimitNanoseconds
+        )
     ) -> [UnitRect]? {
-        let scalarValues = [
-            imageSize.width, imageSize.height,
-            contentPixelRect.minX, contentPixelRect.minY,
-            contentPixelRect.width, contentPixelRect.height,
-            paddingPixels
-        ]
-        guard scalarValues.allSatisfy(\.isFinite),
+        guard imageSize.width.isFinite, imageSize.height.isFinite,
               imageSize.width > 1, imageSize.height > 1,
-              contentPixelRect.width > 1, contentPixelRect.height > 1,
-              paddingPixels >= 0 else { return [] }
+              isUsable(contentPixelRect), contentPixelRect.width > 1, contentPixelRect.height > 1,
+              paddingPixels.isFinite, paddingPixels >= 0 else { return nil }
 
-        var acceptedPixelRects: [CGRect] = []
+        var accepted = BlockIndex()
         for block in blocks {
             // One observation is one user-visible text block. Several matching OCR candidates or
             // several regex hits inside that candidate still produce exactly one block rectangle.
@@ -1377,8 +1354,9 @@ enum TextFollowFrameGeometry {
             }
             guard blockMatches else { continue }
             let box = block.normalizedBoundingBox
-            let values = [box.minX, box.minY, box.width, box.height]
-            guard values.allSatisfy(\.isFinite), box.width > 0, box.height > 0 else { continue }
+            // If we cannot locate a match, publishing just the other blocks
+            // would leave the missing text exposed.
+            guard isUsable(box) else { return nil }
 
             let imageRect = CGRect(
                 x: box.minX * imageSize.width,
@@ -1387,26 +1365,88 @@ enum TextFollowFrameGeometry {
                 height: box.height * imageSize.height
             )
             let expanded = imageRect.insetBy(dx: -paddingPixels, dy: -paddingPixels)
+            guard isUsable(expanded) else { return nil }
             let clipped = expanded.intersection(contentPixelRect)
             guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { continue }
 
             // Vision can occasionally return the same observation twice. Only essentially
             // identical geometry is removed; separate, overlapping text blocks remain separate.
-            guard !acceptedPixelRects.contains(where: { approximatelyEqual($0, clipped) }) else {
-                continue
-            }
-            acceptedPixelRects.append(clipped)
+            accepted.insert(clipped)
         }
 
-        return acceptedPixelRects.map { UnitRect(rect: $0, in: contentPixelRect) }
+        return accepted.rects.map { UnitRect(rect: $0, in: contentPixelRect) }
+    }
+
+    private static func isUsable(_ rect: CGRect) -> Bool {
+        // CGRect.width and height standardize negative sizes. Check the raw
+        // values as well as the far edges after scaling and padding.
+        rect.size.width > 0 && rect.size.height > 0 &&
+            (rect.origin.x + rect.size.width).isFinite &&
+            (rect.origin.y + rect.size.height).isFinite && !rect.isInfinite
+    }
+
+    /// Preserve the first occurrence and input order. A half-pixel match
+    /// places the centers within 0.75 pixels per axis. Only the exact
+    /// four-component comparison below can discard a block, including
+    /// across cell boundaries.
+    private struct BlockIndex {
+        private struct Cell: Hashable {
+            let x: CGFloat
+            let y: CGFloat
+        }
+
+        // Most scans fit in a small flat array. Delay building the grid
+        // until enough distinct matches justify the allocation.
+        private static let linearLimit = 256
+        private var buckets: [Cell: [Int]] = [:]
+        private(set) var rects: [CGRect] = []
+
+        mutating func insert(_ rect: CGRect) {
+            if rects.count < Self.linearLimit {
+                guard !rects.contains(where: { approximatelyEqual($0, rect) }) else { return }
+            } else {
+                if buckets.isEmpty {
+                    buckets.reserveCapacity(rects.count)
+                    for index in rects.indices { indexRect(at: index) }
+                }
+                guard !contains(rect) else { return }
+            }
+            rects.append(rect)
+            if !buckets.isEmpty { indexRect(at: rects.count - 1) }
+        }
+
+        private func cell(_ coordinate: CGFloat) -> CGFloat {
+            (coordinate / 16).rounded(.down)
+        }
+
+        private mutating func indexRect(at index: Int) {
+            let rect = rects[index]
+            let key = Cell(x: cell(rect.midX), y: cell(rect.midY))
+            buckets[key, default: []].append(index)
+        }
+
+        private func contains(_ rect: CGRect) -> Bool {
+            // A conservative one-pixel margin covers rounding at exact
+            // half-pixel boundaries. It intersects at most four cells.
+            let left = cell(rect.midX - 1), right = cell(rect.midX + 1)
+            let bottom = cell(rect.midY - 1), top = cell(rect.midY + 1)
+            func matches(_ x: CGFloat, _ y: CGFloat) -> Bool {
+                buckets[Cell(x: x, y: y)]?.contains { approximatelyEqual(rects[$0], rect) } == true
+            }
+            return matches(left, bottom)
+                || (right != left && matches(right, bottom))
+                || (top != bottom && matches(left, top))
+                || (right != left && top != bottom && matches(right, top))
+        }
     }
 
     private static func approximatelyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        // Both rectangles are clipped, finite and have positive sizes.
         let tolerance: CGFloat = 0.5
-        return abs(lhs.minX - rhs.minX) <= tolerance
-            && abs(lhs.minY - rhs.minY) <= tolerance
-            && abs(lhs.width - rhs.width) <= tolerance
-            && abs(lhs.height - rhs.height) <= tolerance
+        return abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.size.width - rhs.size.width) <= tolerance
+            && abs(lhs.size.height - rhs.size.height) <= tolerance
     }
 }
 
