@@ -333,6 +333,51 @@ final class GeometryModelsTests: XCTestCase {
     }
 
     @MainActor
+    func testPartialMosaicRepaintMatchesClippingTheWholeGrid() throws {
+        let width = 191, height = 93
+        for useFilter in [false, true] {
+            let region = MaskRegion(
+                name: "Grid", mode: .display, normalizedRect: .full, style: .mosaic,
+                granularity: 0.37, tint: .mint, cornerRadius: 9
+            )
+            let view = MaskEffectView(region: region, makeFilter: { useFilter ? CIFilter(name: $0) : nil })
+            view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            view.update(region: region)
+            let cell = view.renderedMosaicCellSize
+            let clips = [
+                CGRect(x: cell * 3, y: cell, width: 0.5, height: cell * 2),
+                CGRect(x: 58.33, y: 22.75, width: 55.1, height: 32.4),
+                CGRect(x: -10, y: -10, width: 31, height: 23),
+                CGRect(x: 173, y: 81, width: 24, height: 18),
+                CGRect(x: 500, y: 500, width: 5, height: 5)
+            ]
+            for scale in [1, 2] {
+                for clip in clips {
+                    func draw(_ dirty: CGRect) throws -> Data {
+                        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+                            bitmapDataPlanes: nil, pixelsWide: width * scale, pixelsHigh: height * scale,
+                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                            colorSpaceName: .deviceRGB, bytesPerRow: 4 * width * scale, bitsPerPixel: 32
+                        ))
+                        let graphics = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+                        NSGraphicsContext.saveGraphicsState()
+                        defer { NSGraphicsContext.restoreGraphicsState() }
+                        NSGraphicsContext.current = graphics
+                        let context = graphics.cgContext
+                        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                        context.clear(view.bounds)
+                        context.clip(to: clip)
+                        view.draw(dirty)
+                        let bytes = try XCTUnwrap(bitmap.bitmapData)
+                        return Data(bytes: bytes, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+                    }
+                    XCTAssertEqual(try draw(clip), try draw(view.bounds), "clip \(clip), scale \(scale), filter \(useFilter)")
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testMosaicOverlayPixelatesBackdropAndUpdatesCellSize() {
         var region = MaskRegion(
             name: "Mosaic",

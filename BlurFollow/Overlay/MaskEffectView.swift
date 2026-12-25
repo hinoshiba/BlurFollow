@@ -83,11 +83,8 @@ final class MaskEffectView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let parameters = MaskVisualParameters.resolve(
-            strength: region.strength,
-            granularity: region.granularity,
-            maskSize: bounds.size
-        )
+        let dirty = bounds.intersection(dirtyRect)
+        guard !dirty.isEmpty else { return }
         let path = NSBezierPath(
             roundedRect: bounds,
             xRadius: effectiveCornerRadius,
@@ -104,34 +101,43 @@ final class MaskEffectView: NSView {
             // cell tint above it so the area remains visible on flat-colour backgrounds. If Core
             // Image cannot create the public filter, the opaque grid is a fail-closed fallback.
             NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
             path.addClip()
+            let parameters = MaskVisualParameters.resolve(
+                strength: region.strength,
+                granularity: region.granularity,
+                maskSize: bounds.size
+            )
             let cell = CGFloat(parameters.mosaicCellSize)
             let tint = region.tint.components
-            let columns = Int(ceil(bounds.width / cell))
-            let rows = Int(ceil(bounds.height / cell))
-            let hasBackdropPixelation = usesBackdropMosaicFilter
-            for row in 0..<rows {
-                for column in 0..<columns {
-                    let alternate = (row + column) % 2 == 0
-                    let alpha = hasBackdropPixelation ? (alternate ? 0.10 : 0.06) : 1
-                    let color = alternate
-                        ? NSColor(
-                            calibratedRed: CGFloat(min(1, tint.red * 0.85 + 0.04)),
-                            green: CGFloat(min(1, tint.green * 0.85 + 0.04)),
-                            blue: CGFloat(min(1, tint.blue * 0.85 + 0.04)),
-                            alpha: CGFloat(alpha)
-                        )
-                        : NSColor(
-                            calibratedRed: CGFloat(tint.red * 0.65),
-                            green: CGFloat(tint.green * 0.65),
-                            blue: CGFloat(tint.blue * 0.65),
-                            alpha: CGFloat(alpha)
-                        )
-                    color.setFill()
+            let light = NSColor(
+                calibratedRed: CGFloat(min(1, tint.red * 0.85 + 0.04)),
+                green: CGFloat(min(1, tint.green * 0.85 + 0.04)),
+                blue: CGFloat(min(1, tint.blue * 0.85 + 0.04)),
+                alpha: usesBackdropMosaicFilter ? 0.10 : 1
+            )
+            let dark = NSColor(
+                calibratedRed: CGFloat(tint.red * 0.65),
+                green: CGFloat(tint.green * 0.65),
+                blue: CGFloat(tint.blue * 0.65),
+                alpha: usesBackdropMosaicFilter ? 0.06 : 1
+            )
+            // Keep each cell anchored to the full mask. Include the neighbor
+            // on both sides for the one-point overlap and fractional pixels.
+            func cells(from start: CGFloat, to end: CGFloat, extent: CGFloat) -> Range<Int> {
+                let count = Int(ceil(extent / cell))
+                let first = Int(floor(start / cell)) - 1
+                let past = Int(ceil(end / cell)) + 1
+                return (first..<past).clamped(to: 0..<count)
+            }
+            let columns = cells(from: dirty.minX, to: dirty.maxX, extent: bounds.width)
+            let rows = cells(from: dirty.minY, to: dirty.maxY, extent: bounds.height)
+            for row in rows {
+                for column in columns {
+                    ((row + column).isMultiple(of: 2) ? light : dark).setFill()
                     NSRect(x: CGFloat(column) * cell, y: CGFloat(row) * cell, width: cell + 1, height: cell + 1).fill()
                 }
             }
-            NSGraphicsContext.restoreGraphicsState()
         case .redact:
             NSColor(calibratedRed: 0.055, green: 0.063, blue: 0.10, alpha: 1).setFill()
             path.fill()
