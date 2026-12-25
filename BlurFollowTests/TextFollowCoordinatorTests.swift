@@ -496,6 +496,79 @@ final class TextFollowCoordinatorTests: XCTestCase {
         XCTAssertEqual(rects[1].x, 0.55, accuracy: 0.000_001)
     }
 
+    func testOneFrameSharesPlacementsWithoutCombiningRuleIDsOrConfigurations() throws {
+        let source = try XCTUnwrap(makeIdentity())
+        var first = makeRule(identity: source)
+        first.padding = 0
+        var visual = makeRule(identity: source, strength: 0.25, cornerRadius: 1)
+        visual.padding = 0
+        var padded = makeRule(identity: source)
+        padded.padding = 4
+        var prefix = makeRule(identity: source)
+        prefix.padding = 0
+        prefix.matchMode = .prefix
+        let rules = [first, visual, padded, prefix]
+        let specifications = try rules.map { try TextFollowProcessingSpecification(rule: $0) }
+        let frame = CGRect(x: 0, y: 0, width: 256, height: 128)
+        func scan(_ text: String) throws -> [UUID: [UnitRect]] {
+            try XCTUnwrap(TextFollowFrameGeometry.matchesByRule(
+                blocks: [TextFollowRecognizedBlock(
+                    candidates: ["unrelated", text],
+                    normalizedBoundingBox: CGRect(x: 0.25, y: 0.25, width: 0.25, height: 0.25)
+                )],
+                specifications: specifications, imageSize: frame.size,
+                contentPixelRect: frame, appearanceScale: 2
+            ))
+        }
+        let initial = try scan("secret")
+        XCTAssertEqual(Set(initial.keys), Set(rules.map(\.id)))
+        XCTAssertEqual(initial[first.id], initial[visual.id])
+        XCTAssertEqual(initial[first.id]?.first?.rect(in: frame), CGRect(x: 64, y: 32, width: 64, height: 32))
+        XCTAssertEqual(initial[padded.id]?.first?.rect(in: frame), CGRect(x: 56, y: 24, width: 80, height: 48))
+        let next = try scan("secret 2")
+        XCTAssertEqual(next[first.id], [])
+        XCTAssertEqual(next[visual.id], [])
+        XCTAssertEqual(next[padded.id], [])
+        XCTAssertEqual(next[prefix.id], initial[first.id])
+        XCTAssertEqual(try scan("secret"), initial)
+    }
+
+    func testFrameMatchesUseExactRegexBytesAndRejectPartialResults() throws {
+        let source = try XCTUnwrap(makeIdentity())
+        func makeSpec(_ pattern: String) throws -> TextFollowProcessingSpecification {
+            var rule = makeRule(identity: source)
+            rule.matchMode = .regex
+            rule.pattern = pattern
+            return try TextFollowProcessingSpecification(rule: rule)
+        }
+        let literal = try TextFollowProcessingSpecification(rule: makeRule(identity: source))
+        let composed = try makeSpec("が")
+        let decomposed = try makeSpec("か\u{3099}")
+        let repeated = try makeSpec("か\u{3099}")
+        let frame = CGRect(x: 0, y: 0, width: 512, height: 512)
+        func scan(_ bounds: CGRect, deadline: UInt64 = .max) -> [UUID: [UnitRect]]? {
+            TextFollowFrameGeometry.matchesByRule(
+                blocks: [
+                    TextFollowRecognizedBlock(candidates: ["secret"], normalizedBoundingBox: .init(
+                        x: 0.1, y: 0.1, width: 0.25, height: 0.25
+                    )),
+                    TextFollowRecognizedBlock(candidates: ["か\u{3099}"], normalizedBoundingBox: bounds)
+                ],
+                specifications: [literal, composed, decomposed, repeated],
+                imageSize: frame.size, contentPixelRect: frame, appearanceScale: 1,
+                regexDeadline: deadline
+            )
+        }
+        let valid = CGRect(x: 0.5, y: 0.5, width: 0.25, height: 0.25)
+        let result = try XCTUnwrap(scan(valid))
+        XCTAssertEqual(result[literal.ruleID]?.count, 1)
+        XCTAssertEqual(result[composed.ruleID], [])
+        XCTAssertEqual(result[decomposed.ruleID]?.count, 1)
+        XCTAssertEqual(result[repeated.ruleID], result[decomposed.ruleID])
+        XCTAssertNil(scan(.null))
+        XCTAssertNil(scan(valid, deadline: 0))
+    }
+
     func testRecognitionTracksPatternBytesAndIgnoresVisualOnlyEdits() throws {
         var rule = makeRule(identity: try XCTUnwrap(makeIdentity()))
         rule.matchMode = .regex

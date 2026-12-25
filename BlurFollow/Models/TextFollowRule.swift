@@ -12,7 +12,7 @@ enum TextMatchMode: String, Codable, CaseIterable, Identifiable, Sendable {
 /// Pattern edits, validation and OCR configuration use the exact input.
 /// Swift String equality considers canonical Unicode spellings equivalent,
 /// but ICU regular expressions can distinguish their code points.
-struct TextMatchInput: Equatable, Sendable {
+struct TextMatchInput: Hashable, Sendable {
     var mode: TextMatchMode
     var pattern: String
 
