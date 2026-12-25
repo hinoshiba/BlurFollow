@@ -3,6 +3,85 @@ import XCTest
 
 @MainActor
 final class MaskStoreTests: XCTestCase {
+    func testOverlayPollingFollowsEnabledMasksAndDoesNotRestartAfterStop() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MaskStore(storageURL: directory.appendingPathComponent("Masks.json"))
+        let overlay = OverlayCoordinator(store: store, tracker: WindowTracker())
+        defer { overlay.stop() }
+        overlay.start()
+        overlay.start()
+        XCTAssertFalse(overlay.isPolling)
+
+        var mask = makeDisplayRegion(index: 1, isEnabled: false)
+        // This deliberately missing display keeps every test panel off-screen.
+        mask.displayIdentifier = "missing-\(UUID().uuidString)"
+        XCTAssertNotNil(store.add(mask, hasUnlimitedAccess: true))
+        XCTAssertFalse(overlay.isPolling)
+        store.setEnabled(true, for: mask.id)
+        XCTAssertTrue(overlay.isPolling)
+        XCTAssertEqual(store.trackingStates[mask.id], .unavailable)
+        store.masksEnabled = false
+        XCTAssertFalse(overlay.isPolling)
+        store.masksEnabled = true
+        XCTAssertTrue(overlay.isPolling)
+        overlay.stop()
+        store.coverLastPositionEnabled.toggle()
+        store.setEnabled(false, for: mask.id)
+        store.setEnabled(true, for: mask.id)
+        XCTAssertFalse(overlay.isPolling)
+        overlay.start()
+        XCTAssertTrue(overlay.isPolling)
+        store.setEnabled(false, for: mask.id)
+        XCTAssertFalse(overlay.isPolling)
+        store.setEnabled(true, for: mask.id)
+        store.remove(id: mask.id)
+        XCTAssertFalse(overlay.isPolling)
+    }
+
+    func testOverlayPositionBelongsToTheSelectedWindowEvenAcrossPause() throws {
+        let display = makeDisplayRegion(index: 1)
+        var window = makeWindowRegion(index: 2)
+        var other = makeWindowRegion(index: 3)
+        let frame = CGRect(x: 28, y: 52, width: 700, height: 510)
+        var state = OverlayRefreshState()
+        XCTAssertTrue(state.configure([window, display, other], masksEnabled: true).isEmpty)
+        XCTAssertEqual(state.activeRegions, [window, display, other])
+        XCTAssertEqual(Set(state.windowAnchors.keys), [window.id, other.id])
+        state.remember(frame, for: window.id)
+        state.remember(frame, for: display.id)
+        XCTAssertNil(state.lastKnownFrame(for: display.id))
+
+        window.strength = 0.2
+        window.normalizedRect = .full
+        XCTAssertTrue(state.configure([window, display, other], masksEnabled: true).isEmpty)
+        XCTAssertEqual(state.activeRegions.first, window)
+        XCTAssertEqual(state.lastKnownFrame(for: window.id), frame)
+        other.isEnabled = false
+        XCTAssertTrue(state.configure([display, window, other], masksEnabled: true).isEmpty)
+        XCTAssertEqual(state.activeRegions, [display, window])
+        XCTAssertEqual(state.windowAnchors[window.id], window.windowAnchor)
+        XCTAssertEqual(state.windowAnchors.count, 1)
+        XCTAssertEqual(state.lastKnownFrame(for: window.id), frame)
+        XCTAssertTrue(state.configure([window, display, other], masksEnabled: false).isEmpty)
+        XCTAssertTrue(state.activeRegions.isEmpty && state.windowAnchors.isEmpty)
+        XCTAssertEqual(state.lastKnownFrame(for: window.id), frame)
+
+        window.windowAnchor = makeWindowAnchor(windowID: 44)
+        XCTAssertTrue(state.configure([window, display, other], masksEnabled: false).isEmpty)
+        XCTAssertNil(state.lastKnownFrame(for: window.id))
+        state.remember(frame, for: window.id)
+        XCTAssertNil(state.lastKnownFrame(for: window.id))
+        XCTAssertEqual(state.configure([window], masksEnabled: true), [display.id, other.id])
+        state.remember(frame, for: window.id)
+        window.windowAnchor?.processID = 73
+        XCTAssertTrue(state.configure([window], masksEnabled: true).isEmpty)
+        XCTAssertNil(state.lastKnownFrame(for: window.id))
+        state.remember(frame, for: window.id)
+        XCTAssertEqual(state.configure([], masksEnabled: true), [window.id])
+        XCTAssertNil(state.lastKnownFrame(for: window.id))
+    }
+
     func testFreePlanRejectsEleventhDisplayMaskButKeepsExistingMasks() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
