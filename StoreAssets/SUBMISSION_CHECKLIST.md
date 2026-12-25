@@ -96,7 +96,11 @@ from a source-tree assumption.
   expected answer is no data collected by the developer and no tracking.
 - [ ] `PrivacyInfo.xcprivacy` matches the archive and the current Apple required-
   reason API rules, including `NSPrivacyAccessedAPICategoryUserDefaults` reason
-  `CA92.1` for app-only review-prompt preferences.
+  `CA92.1` for app-only review-prompt preferences and
+  `NSPrivacyAccessedAPICategoryFileTimestamp` reason `C617.1` for `fstat`
+  metadata checks on the app container’s mask file and its backup. Check
+  [Apple’s current reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype)
+  again if the storage location or the purpose changes.
 - [ ] The published policy accurately covers in-memory window-frame and Vision
   processing, non-persistence of frames and recognized candidate strings, local
   mask/rule/window metadata (including saved patterns), primary and backup

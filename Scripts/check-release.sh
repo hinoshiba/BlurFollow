@@ -60,7 +60,24 @@ test -f "$APP/Contents/Resources/SECURITY.md"
 test -f "$APP/Contents/Resources/Docs/RELEASE.md"
 test -f "$APP/Contents/Resources/Docs/THREAT_MODEL.md"
 test -f "$APP/Contents/Resources/Docs/COMPATIBILITY.md"
-test -f "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
+# The local packager copies the manifest verbatim. Check the payload and
+# keep the declarations paired with the APIs used by the app.
+MANIFEST="$APP/Contents/Resources/PrivacyInfo.xcprivacy"
+cmp "$ROOT_DIR/BlurFollow/Resources/PrivacyInfo.xcprivacy" "$MANIFEST"
+if ! plutil -convert json -o - "$MANIFEST" | jq -e '
+    def declares($category; $reason):
+        any(.NSPrivacyAccessedAPITypes[];
+            .NSPrivacyAccessedAPIType == $category and
+            any(.NSPrivacyAccessedAPITypeReasons[]; . == $reason));
+    .NSPrivacyTracking == false and
+    .NSPrivacyTrackingDomains == [] and
+    .NSPrivacyCollectedDataTypes == [] and
+    declares("NSPrivacyAccessedAPICategoryUserDefaults"; "CA92.1") and
+    declares("NSPrivacyAccessedAPICategoryFileTimestamp"; "C617.1")
+' >/dev/null; then
+    print -u2 "Review the bundled privacy manifest and required API reasons."
+    exit 1
+fi
 test -f "$APP/Contents/Resources/ja.lproj/Localizable.strings"
 test -f "$APP/Contents/Resources/en.lproj/Localizable.strings"
 test -f "$APP/Contents/Resources/ja.lproj/InfoPlist.strings"
