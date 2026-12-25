@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import BlurFollow
 
@@ -629,6 +630,90 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertTrue(restored.borderEnabled)
     }
 
+    func testInvalidMaskCannotReachObserversOrConsumeTheFreeSlot() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        var changes = 0
+        let observer = store.$regions.dropFirst().sink { _ in changes += 1 }
+        defer { observer.cancel() }
+
+        var mask = makeWindowRegion(index: 1)
+        let valid = mask
+        mask.windowAnchor = nil
+        XCTAssertNil(store.add(mask, hasUnlimitedAccess: false))
+        mask = valid
+        mask.windowAnchor?.initialFrame.width = -800
+        XCTAssertNil(store.add(mask, hasUnlimitedAccess: true))
+        var dormant = makeDisplayRegion(index: 2)
+        dormant.windowAnchor = makeWindowAnchor(windowID: 42)
+        dormant.windowAnchor?.initialFrame.x = .nan
+        XCTAssertNil(store.add(dormant, hasUnlimitedAccess: true))
+        XCTAssertTrue(store.regions.isEmpty)
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertEqual(changes, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertNotNil(store.add(valid, hasUnlimitedAccess: false))
+        XCTAssertEqual(changes, 1)
+        XCTAssertNotNil(store.recoveryIssue)
+        store.acknowledgeRecoveryIssue()
+        XCTAssertNil(store.recoveryIssue)
+        XCTAssertEqual(MaskStore(storageURL: url).regions.first?.windowAnchor, valid.windowAnchor)
+    }
+
+    func testInvalidLiveEditPreservesPendingValidValueAndRequiresReviewImmediately() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        var mask = try XCTUnwrap(store.add(makeWindowRegion(index: 1), hasUnlimitedAccess: true))
+        let original = try Data(contentsOf: url)
+        mask.strength = 0.35
+        store.updateLive(mask)
+        var changes = 0
+        let observer = store.$regions.dropFirst().sink { _ in changes += 1 }
+        defer { observer.cancel() }
+        var bad = mask
+        bad.strength = .nan
+        store.updateLive(bad)
+        XCTAssertNotNil(store.recoveryIssue)
+        bad = mask
+        bad.windowAnchor?.windowID = 0
+        store.update(bad)
+        bad = mask
+        bad.normalizedRect.x = .infinity
+        store.updateLive(bad)
+        bad = mask
+        bad.normalizedRect.width = -0.1
+        store.update(bad)
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(store.regions, [mask])
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        store.flushPersistence()
+        XCTAssertEqual(MaskStore(storageURL: url).regions.first?.strength, mask.strength)
+        XCTAssertEqual(try Data(contentsOf: url.appendingPathExtension("backup")), original)
+        XCTAssertNotNil(store.recoveryIssue)
+        store.acknowledgeRecoveryIssue()
+        XCTAssertNil(store.recoveryIssue)
+    }
+
+    func testInvalidEditDoesNotReplaceAnExistingRecoveryExplanation() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bytes = Data("unreadable".utf8)
+        try bytes.write(to: url)
+        let store = MaskStore(storageURL: url)
+        let issue = try XCTUnwrap(store.recoveryIssue)
+        var mask = makeDisplayRegion(index: 1)
+        mask.cornerRadius = 41
+        XCTAssertNil(store.add(mask, hasUnlimitedAccess: true))
+        XCTAssertEqual(store.recoveryIssue, issue)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+    }
+
     func testRejectsOutOfRangeGranularity() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
@@ -641,10 +726,11 @@ final class MaskStoreTests: XCTestCase {
             mode: .display,
             normalizedRect: UnitRect(x: 0.1, y: 0.2, width: 0.3, height: 0.1)
         ), hasUnlimitedAccess: true))
+        let original = try store.exportData()
         region.granularity = 1.01
         store.update(region)
 
-        XCTAssertThrowsError(try store.exportData())
+        XCTAssertEqual(try store.exportData(), original)
         XCTAssertNotNil(store.recoveryIssue)
     }
 
@@ -941,6 +1027,34 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertTrue(restored.textRules.isEmpty)
     }
 
+    func testRestoredMasksStillRejectOutOfBoundsAppearanceAndOverflowingFrames() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        let valid = makeWindowRegion(index: 1)
+        XCTAssertTrue(store.validateSelection(try XCTUnwrap(valid.windowAnchor)))
+        XCTAssertNotNil(store.add(valid, hasUnlimitedAccess: true))
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: store.exportData()) as? [String: Any])
+        var invalidAppearance = valid
+        invalidAppearance.granularity = 1.01
+        var invalidFrame = valid
+        invalidFrame.windowAnchor?.initialFrame.x = 1e308
+        invalidFrame.windowAnchor?.initialFrame.width = 1e308
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        for bad in [invalidAppearance, invalidFrame] {
+            snapshot["regions"] = try JSONSerialization.jsonObject(with: encoder.encode([bad]))
+            let data = try JSONSerialization.data(withJSONObject: snapshot)
+            try data.write(to: url, options: .atomic)
+            let restored = MaskStore(storageURL: url)
+            XCTAssertNotNil(restored.recoveryIssue)
+            XCTAssertTrue(restored.regions.isEmpty)
+            XCTAssertFalse(restored.masksEnabled)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+        }
+    }
+
     func testRejectsWindowFrameWhoseDerivedBoundsOverflow() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
@@ -956,15 +1070,17 @@ final class MaskStoreTests: XCTestCase {
             initialFrame: CodableRect(CGRect(x: 1e308, y: 1e308, width: 1e308, height: 1e308)),
             processID: 42
         )
-        store.add(MaskRegion(
+        let original = try store.exportData()
+        XCTAssertFalse(store.validateSelection(anchor))
+        XCTAssertNil(store.add(MaskRegion(
             name: "Overflowing frame",
             mode: .window,
             normalizedRect: UnitRect(x: 0.1, y: 0.1, width: 0.2, height: 0.2),
             windowAnchor: anchor,
             style: .redact
-        ), hasUnlimitedAccess: true)
+        ), hasUnlimitedAccess: true))
 
-        XCTAssertThrowsError(try store.exportData())
+        XCTAssertEqual(try store.exportData(), original)
         XCTAssertNotNil(store.recoveryIssue)
     }
 }

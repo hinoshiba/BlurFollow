@@ -314,3 +314,5 @@
 "Preview covered — check the source, masks, and Text Follow" = "Preview covered — check the source, masks, and Text Follow";
 "Reconnect Text Follow or wait for its scan to complete" = "Reconnect Text Follow or wait for its scan to complete";
 "Text scan active · no current matches" = "Text scan active · no current matches";
+"The mask change was rejected. Review every mask before sharing." = "The mask change was rejected. Review every mask before sharing.";
+"The selection could not be used. Select a different area or window." = "The selection could not be used. Select a different area or window.";

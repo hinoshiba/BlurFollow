@@ -136,7 +136,7 @@ final class MaskStore: ObservableObject {
 
     @discardableResult
     func add(_ region: MaskRegion, hasUnlimitedAccess: Bool) -> MaskRegion? {
-        guard !containsDefinition(id: region.id) else { return nil }
+        guard !containsDefinition(id: region.id), validateEdit(region) else { return nil }
         guard MaskAccessPolicy.canCreate(
             kind: region.mode.planKind,
             usage: planUsage,
@@ -174,8 +174,29 @@ final class MaskStore: ObservableObject {
         return rule
     }
 
+    /// Check the same invariants as import and export before publishing to the
+    /// overlay or binding a new window. A pending valid edit can still be saved.
+    func validateSelection(_ anchor: WindowAnchor) -> Bool {
+        acceptEdit((try? Self.validate(anchor)) != nil)
+    }
+
+    private func validateEdit(_ region: MaskRegion) -> Bool {
+        acceptEdit((try? Self.validate(region)) != nil)
+    }
+
+    private func acceptEdit(_ valid: Bool) -> Bool {
+        guard valid else {
+            if recoveryIssue == nil {
+                recoveryIssue = String(localized: "The mask change was rejected. Review every mask before sharing.")
+            }
+            return false
+        }
+        return true
+    }
+
     func update(_ region: MaskRegion) {
-        guard let index = regions.firstIndex(where: { $0.id == region.id }) else { return }
+        guard let index = regions.firstIndex(where: { $0.id == region.id }),
+              validateEdit(region) else { return }
         regions[index] = region
     }
 
@@ -200,7 +221,7 @@ final class MaskStore: ObservableObject {
     /// using `update`.
     func updateLive(_ region: MaskRegion) {
         guard let index = regions.firstIndex(where: { $0.id == region.id }),
-              regions[index] != region else { return }
+              regions[index] != region, validateEdit(region) else { return }
         isApplyingLiveCollectionUpdate = true
         regions[index] = region
         isApplyingLiveCollectionUpdate = false
@@ -400,49 +421,47 @@ final class MaskStore: ObservableObject {
     }
 
     private static func validate(_ snapshot: Snapshot) throws {
-        let identifiers = snapshot.regions.map(\.id) + snapshot.textRules.map(\.id)
-        guard Set(identifiers).count == identifiers.count else {
-            throw SnapshotError.invalidMask
-        }
-
+        var ids = Set<UUID>(minimumCapacity: snapshot.regions.count + snapshot.textRules.count)
         for region in snapshot.regions {
-            let unit = region.normalizedRect
-            let values = [
-                unit.x, unit.y, unit.width, unit.height,
-                region.strength, region.granularity, region.cornerRadius
-            ]
-            guard values.allSatisfy(\.isFinite),
-                  unit.x >= 0, unit.y >= 0,
-                  unit.width >= 0.002, unit.height >= 0.002,
-                  unit.x + unit.width <= 1.000_001,
-                  unit.y + unit.height <= 1.000_001,
-                  (0...1).contains(region.strength),
-                  (0...1).contains(region.granularity),
-                  (0...40).contains(region.cornerRadius),
-                  region.createdAt.timeIntervalSinceReferenceDate.isFinite else {
-                throw SnapshotError.invalidMask
-            }
-
-            if region.mode == .window {
-                guard let anchor = region.windowAnchor else { throw SnapshotError.invalidMask }
-                try validate(anchor)
-            }
+            guard ids.insert(region.id).inserted else { throw SnapshotError.invalidMask }
+            try validate(region)
         }
-
         for rule in snapshot.textRules {
+            guard ids.insert(rule.id).inserted else { throw SnapshotError.invalidMask }
             try validate(rule)
         }
     }
 
+    private static func validate(_ region: MaskRegion) throws {
+        let unit = region.normalizedRect
+        // Ordered bounds on both ends also reject NaN and infinity. Avoid
+        // building a scratch array for every slider event.
+        guard unit.x >= 0, unit.y >= 0,
+              unit.width >= 0.002, unit.height >= 0.002,
+              unit.x + unit.width <= 1.000_001,
+              unit.y + unit.height <= 1.000_001,
+              (0...1).contains(region.strength),
+              (0...1).contains(region.granularity),
+              (0...40).contains(region.cornerRadius),
+              region.createdAt.timeIntervalSinceReferenceDate.isFinite else {
+            throw SnapshotError.invalidMask
+        }
+
+        if region.mode == .window {
+            guard let anchor = region.windowAnchor else { throw SnapshotError.invalidMask }
+            try validate(anchor)
+        } else if let frame = region.windowAnchor?.initialFrame {
+            // A dormant anchor is ignored for display placement, but its
+            // coordinates still have to round-trip through JSON.
+            guard frame.x.isFinite, frame.y.isFinite,
+                  frame.width.isFinite, frame.height.isFinite else {
+                throw SnapshotError.invalidMask
+            }
+        }
+    }
+
     private static func validate(_ rule: TextFollowRule, previous: TextFollowRule? = nil) throws {
-        let values = [
-            rule.strength,
-            rule.granularity,
-            rule.cornerRadius,
-            rule.padding
-        ]
-        guard values.allSatisfy(\.isFinite),
-              (0...1).contains(rule.strength),
+        guard (0...1).contains(rule.strength),
               (0...1).contains(rule.granularity),
               (0...40).contains(rule.cornerRadius),
               (0...TextFollowRule.maximumPadding).contains(rule.padding),
@@ -461,14 +480,8 @@ final class MaskStore: ObservableObject {
 
     private static func validate(_ anchor: WindowAnchor) throws {
         let frame = anchor.initialFrame
-        let rect = frame.cgRect
-        let frameValues = [
-            rect.minX, rect.minY, rect.maxX, rect.maxY,
-            rect.width, rect.height
-        ]
         guard anchor.windowID != 0,
               !anchor.bundleIdentifier.isEmpty || !anchor.applicationName.isEmpty,
-              frameValues.allSatisfy(\.isFinite),
               frame.width >= 80,
               frame.height >= 60,
               frame.width <= 100_000,
