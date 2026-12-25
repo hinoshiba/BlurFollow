@@ -17,14 +17,14 @@ upstream source are welcome.
 
 ## Private reporting
 
-Use **Security → Report a vulnerability** in the canonical GitHub repository.
-That opens a private vulnerability report. If private reporting is unavailable,
-contact the repository owner through the private contact method on their GitHub
-profile and request a secure reporting channel. Do not put exploit details,
-captured pixels, real window titles, signing data, or personal information in a
-public issue.
+If **Security → Report a vulnerability** is available in the GitHub
+repository, use it to send a private report. Otherwise, email
+[support@hinoshiba.com](mailto:support@hinoshiba.com) to request a secure reporting
+channel. In the first message, give only the app name and affected version.
+Keep sensitive details out of email, public issues and pull requests. Never
+send credentials or signing material.
 
-Include, when possible:
+Once a private channel is available, include the following when possible.
 
 - affected version, macOS version/build, Mac architecture, and distribution
   channel;

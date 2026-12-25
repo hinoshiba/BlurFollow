@@ -5,7 +5,9 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: Do not include screenshots or titles containing confidential information.
+      value: |
+        This issue is public. [Report security or privacy problems privately](https://github.com/hinoshiba/BlurFollow/security/policy).
+        Use synthetic examples. Omit real window titles, sensitive screenshots and private information.
   - type: textarea
     id: summary
     attributes:
