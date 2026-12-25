@@ -43,6 +43,7 @@ targets:
           - BlurFollow.entitlements
     postBuildScripts:
       - name: Embed OSS and provenance documents
+        showEnvVars: false
         script: |
           set -euo pipefail
           RESOURCE_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
