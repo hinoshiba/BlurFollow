@@ -292,10 +292,10 @@ final class WindowDescriptionBatchTests: XCTestCase {
         ]
         let malformed: [String: Any] = ["marker": "malformed"]
 
-        let result = WindowDescriptionBatch.informationByID(
+        let result = WindowDescriptionBatch(
             from: [second, unrelated, malformed, first],
             requestedWindowIDs: [41, 73, 88]
-        )
+        ).unique
 
         XCTAssertEqual(Set(result.keys), [41, 73])
         XCTAssertEqual(try XCTUnwrap(result[41]?["marker"] as? String), "first")
@@ -306,15 +306,74 @@ final class WindowDescriptionBatchTests: XCTestCase {
 
     func testRejectsDuplicateDescriptionForRequestedWindowID() {
         let duplicateID = CGWindowID(52)
-        let result = WindowDescriptionBatch.informationByID(
+        let result = WindowDescriptionBatch(
             from: [
                 [kCGWindowNumber as String: NSNumber(value: duplicateID), "marker": "a"],
                 [kCGWindowNumber as String: NSNumber(value: duplicateID), "marker": "b"]
             ],
             requestedWindowIDs: [duplicateID]
-        )
+        ).unique
 
         XCTAssertTrue(result.isEmpty)
+    }
+
+    func testWindowNumberPreservesSignedQuartzBitsWithoutTruncatingAliases() {
+        XCTAssertEqual(WindowDescriptionNumber.windowID(NSNumber(value: Int32.min)), 0x8000_0000)
+        XCTAssertEqual(WindowDescriptionNumber.windowID(NSNumber(value: -1)), UInt32.max)
+        XCTAssertEqual(WindowDescriptionNumber.windowID(NSNumber(value: UInt32.max)), UInt32.max)
+        XCTAssertEqual(WindowDescriptionNumber.windowID(NSNumber(value: 1)), 1)
+        XCTAssertNil(WindowDescriptionNumber.windowID(NSNumber(value: 0)))
+        XCTAssertEqual(WindowDescriptionNumber.integer(NSNumber(value: 0)), 0)
+        XCTAssertEqual(WindowDescriptionNumber.integer(NSNumber(value: Int32.max)), Int32.max)
+        XCTAssertNil(WindowDescriptionNumber.integer(NSNumber(value: UInt32.max)))
+
+        for invalid in [
+            NSNumber(value: false), NSNumber(value: true), NSNumber(value: 0.75),
+            NSNumber(value: -1.9), NSNumber(value: UInt64(4_294_967_297)),
+            NSNumber(value: Int64(Int32.min) - 1), NSNumber(value: Double.nan),
+            NSNumber(value: Double.infinity), NSNumber(value: -Double.infinity)
+        ] {
+            XCTAssertNil(WindowDescriptionNumber.windowID(invalid))
+            XCTAssertNil(WindowDescriptionNumber.integer(invalid))
+        }
+    }
+
+    func testDistinguishesAmbiguousRowsFromAnAbsentIDRegardlessOfOrder() {
+        let key = kCGWindowNumber as String
+        let descriptions = [
+            [key: NSNumber(value: 42.25)], [key: NSNumber(value: 42)],
+            [key: NSNumber(value: 43)], [key: NSNumber(value: 43)],
+            [key: NSNumber(value: true)], [key: NSNumber(value: 98.5)],
+            [key: NSNumber(value: Int32(-1))]
+        ]
+        for rows in [descriptions, Array(descriptions.reversed())] {
+            let batch = WindowDescriptionBatch(
+                from: rows,
+                requestedWindowIDs: [1, 42, 43, 44, UInt32.max]
+            )
+            XCTAssertEqual(batch.ambiguous, [1, 42, 43])
+            XCTAssertEqual(Set(batch.unique.keys), [UInt32.max])
+        }
+    }
+
+    func testRebindKeepsAllRequestedTitleMatchesAndDetectsIDsAcrossOtherTitles() {
+        let number = kCGWindowNumber as String
+        let title = kCGWindowName as String
+        let rows: [[String: Any]] = [
+            [number: 10, title: "資料"], [number: 11, title: "資料"],
+            [number: 10, title: "別の資料"], [number: 12], [number: 13, title: ""]
+        ]
+        let batch = WindowRebindBatch(from: rows, requestedTitles: ["資料", "見つからない"])
+        XCTAssertEqual(batch.candidates(for: "資料").compactMap { $0[number] as? Int }, [10, 11])
+        XCTAssertTrue(batch.candidates(for: "別の資料").isEmpty)
+        XCTAssertTrue(batch.candidates(for: "見つからない").isEmpty)
+        XCTAssertTrue(batch.candidates(for: "").isEmpty)
+        XCTAssertEqual(batch.ambiguousIDs, [10])
+
+        // An anchor without a stored title needs application-wide ambiguity checks.
+        let untitled = WindowRebindBatch(from: rows, requestedTitles: ["", "資料"])
+        XCTAssertEqual(untitled.candidates(for: "").count, rows.count)
+        XCTAssertEqual(untitled.candidates(for: "資料").count, 2)
     }
 
     func testExactAnchorLookupIgnoresOtherSameTitleCandidatesAndKeepsSmallRecord() throws {
@@ -339,10 +398,10 @@ final class WindowDescriptionBatchTests: XCTestCase {
             "marker": "other-same-title"
         ]
 
-        let exact = WindowDescriptionBatch.informationByID(
+        let exact = WindowDescriptionBatch(
             from: [otherSameTitleCandidate, smallExactAnchor],
             requestedWindowIDs: [41]
-        )
+        ).unique
 
         XCTAssertEqual(Set(exact.keys), [41])
         XCTAssertEqual(try XCTUnwrap(exact[41]?["marker"] as? String), "exact-small-anchor")

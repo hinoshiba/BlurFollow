@@ -68,33 +68,74 @@ enum WindowTrackingExactIdentityPolicy {
     }
 }
 
-/// Pure indexing for a batched WindowServer response. Only requested IDs are retained, and an
-/// unexpected duplicate is rejected instead of choosing an arbitrary identity dictionary.
-enum WindowDescriptionBatch {
-    static func informationByID(
-        from descriptions: [[String: Any]],
-        requestedWindowIDs: Set<CGWindowID>
-    ) -> [CGWindowID: [String: Any]] {
-        var result: [CGWindowID: [String: Any]] = [:]
-        var duplicateIDs: Set<CGWindowID> = []
-        result.reserveCapacity(requestedWindowIDs.count)
+/// Quartz stores IDs in 32-bit fields. Preserve the signed bit pattern used
+/// by CGWindowList while rejecting fractional, wider or Boolean aliases.
+enum WindowDescriptionNumber {
+    static func integer(_ number: NSNumber) -> Int32? {
+        guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return Int32(exactly: number.doubleValue)
+    }
 
+    static func windowID(_ number: NSNumber) -> CGWindowID? {
+        guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        if let signed = Int32(exactly: number.doubleValue) {
+            return signed == 0 ? nil : CGWindowID(bitPattern: signed)
+        }
+        return CGWindowID(exactly: number.doubleValue)
+    }
+}
+
+/// Keep an exact lookup for this refresh only. A repeated ID or a number
+/// that would truncate to a requested ID cannot prove absence or identity.
+struct WindowDescriptionBatch {
+    private(set) var unique: [CGWindowID: [String: Any]] = [:]
+    private(set) var ambiguous: Set<CGWindowID> = []
+
+    init(from descriptions: [[String: Any]], requestedWindowIDs: Set<CGWindowID>) {
+        let singleID = requestedWindowIDs.count == 1 ? requestedWindowIDs.first : nil
+        unique.reserveCapacity(requestedWindowIDs.count)
+        let numberKey = kCGWindowNumber as String
         for description in descriptions {
-            guard
-                let idNumber = description[kCGWindowNumber as String] as? NSNumber
-            else { continue }
-            let windowID = CGWindowID(idNumber.uint32Value)
-            guard requestedWindowIDs.contains(windowID) else { continue }
-
-            if result.updateValue(description, forKey: windowID) != nil {
-                duplicateIDs.insert(windowID)
+            guard let number = description[numberKey] as? NSNumber else { continue }
+            // The low bits are a candidate for rejection only. Never bind
+            // unless the original value is exactly representable.
+            let id = number.uint32Value
+            guard singleID.map({ $0 == id }) ?? requestedWindowIDs.contains(id) else { continue }
+            guard WindowDescriptionNumber.windowID(number) == id,
+                  unique.updateValue(description, forKey: id) == nil else {
+                ambiguous.insert(id)
+                continue
             }
         }
+        for id in ambiguous { unique[id] = nil }
+    }
+}
 
-        for windowID in duplicateIDs {
-            result[windowID] = nil
+/// Build only when a saved identity is gone. All rows count toward ID
+/// ambiguity, even when only one of their titles matches the anchor.
+struct WindowRebindBatch {
+    private let untitledSearch: [[String: Any]]
+    private var byTitle: [String: [[String: Any]]] = [:]
+    private(set) var ambiguousIDs: Set<CGWindowID> = []
+
+    init(from descriptions: [[String: Any]], requestedTitles: Set<String>) {
+        untitledSearch = requestedTitles.contains("") ? descriptions : []
+        var seen: Set<CGWindowID> = []
+        seen.reserveCapacity(descriptions.count)
+        let titleKey = kCGWindowName as String
+        let numberKey = kCGWindowNumber as String
+        for description in descriptions {
+            guard let number = description[numberKey] as? NSNumber else { continue }
+            let id = number.uint32Value
+            if !seen.insert(id).inserted { ambiguousIDs.insert(id) }
+            guard let title = description[titleKey] as? String,
+                  !title.isEmpty, requestedTitles.contains(title) else { continue }
+            byTitle[title, default: []].append(description)
         }
-        return result
+    }
+
+    func candidates(for title: String) -> [[String: Any]] {
+        title.isEmpty ? untitledSearch : byTitle[title] ?? []
     }
 }
 
@@ -144,52 +185,52 @@ final class WindowTracker: ObservableObject {
             case uncertain
         }
 
-        private enum CachedInformation {
-            case found([String: Any])
-            case missing
-        }
-
-        private var informationByID: [CGWindowID: CachedInformation] = [:]
+        private let windowIDs: Set<CGWindowID>
+        private let targeted: WindowDescriptionBatch
         private var allWindowsCache: [[String: Any]]?
         private var loadedAllWindows = false
+        private var fallback: WindowDescriptionBatch?
 
-        init(windowIDs: Set<CGWindowID>) {
-            guard !windowIDs.isEmpty else { return }
-            let descriptions = WindowTracker.descriptions(for: windowIDs) ?? []
-            let prefetched = WindowDescriptionBatch.informationByID(
-                from: descriptions,
-                requestedWindowIDs: windowIDs
-            )
-            informationByID.reserveCapacity(windowIDs.count)
-            for windowID in windowIDs {
-                informationByID[windowID] = prefetched[windowID]
-                    .map(CachedInformation.found) ?? .missing
-            }
+        private let anchors: [UUID: WindowAnchor]
+        private var rebindBatch: WindowRebindBatch?
+
+        init(windowIDs: Set<CGWindowID>, anchors: [UUID: WindowAnchor]) {
+            self.anchors = anchors
+            self.windowIDs = windowIDs
+            let descriptions = windowIDs.isEmpty ? [] : WindowTracker.descriptions(for: windowIDs) ?? []
+            targeted = WindowDescriptionBatch(from: descriptions, requestedWindowIDs: windowIDs)
         }
 
         func information(for windowID: CGWindowID) -> InformationResult {
-            guard let cached = informationByID[windowID] else {
-                return .uncertain
-            }
-            switch cached {
-            case .found(let information):
-                return .found(information)
-            case .missing:
-                // The targeted description API can fail or transiently omit a live window. Use the
-                // one cached all-window snapshot as a bounded fallback before declaring it absent.
-                guard let list = allWindows() else { return .uncertain }
-                let exact = list.filter { information in
-                    guard let number = information[kCGWindowNumber as String] as? NSNumber else {
-                        return false
-                    }
-                    return CGWindowID(number.uint32Value) == windowID
-                }
-                if exact.count == 1 { return .found(exact[0]) }
-                return exact.isEmpty ? .absent : .uncertain
-            }
+            guard windowIDs.contains(windowID) else { return .uncertain }
+            if let info = targeted.unique[windowID] { return .found(info) }
+            let complete = completeInformation(for: windowID)
+            // A disagreement between snapshots cannot justify switching windows.
+            if case .absent = complete, targeted.ambiguous.contains(windowID) { return .uncertain }
+            return complete
         }
 
-        func allWindows() -> [[String: Any]]? {
+        func completeInformation(for windowID: CGWindowID) -> InformationResult {
+            guard windowIDs.contains(windowID) else { return .uncertain }
+            if fallback == nil, let list = allWindows() {
+                fallback = WindowDescriptionBatch(from: list, requestedWindowIDs: windowIDs)
+            }
+            guard let fallback, !fallback.ambiguous.contains(windowID) else { return .uncertain }
+            guard let info = fallback.unique[windowID] else { return .absent }
+            return .found(info)
+        }
+
+        func rebindCandidates() -> WindowRebindBatch? {
+            if let rebindBatch { return rebindBatch }
+            guard let list = allWindows() else { return nil }
+            rebindBatch = WindowRebindBatch(
+                from: list,
+                requestedTitles: Set(anchors.values.map(\.windowTitle))
+            )
+            return rebindBatch
+        }
+
+        private func allWindows() -> [[String: Any]]? {
             if loadedAllWindows { return allWindowsCache }
             loadedAllWindows = true
             allWindowsCache = CGWindowListCopyWindowInfo(
@@ -231,7 +272,7 @@ final class WindowTracker: ObservableObject {
     /// and unambiguous-rebind requirements as Window Pins.
     func frame(for anchor: WindowAnchor, trackingID: UUID) -> TrackedWindowFrame? {
         let anchors = [trackingID: anchor]
-        let lookup = RefreshLookup(windowIDs: requiredWindowIDs(for: anchors))
+        let lookup = RefreshLookup(windowIDs: requiredWindowIDs(for: anchors), anchors: anchors)
         guard case .frame(let frame) = resolution(
             for: anchor,
             trackingID: trackingID,
@@ -264,7 +305,7 @@ final class WindowTracker: ObservableObject {
     /// query and a complete lookup that found no safe continuation. Text Follow uses this to keep a
     /// last-known safety cover only for transient uncertainty, never after confirmed disappearance.
     func resolutions(for anchors: [UUID: WindowAnchor]) -> [UUID: TrackedWindowResolution] {
-        let lookup = RefreshLookup(windowIDs: requiredWindowIDs(for: anchors))
+        let lookup = RefreshLookup(windowIDs: requiredWindowIDs(for: anchors), anchors: anchors)
         var result: [UUID: TrackedWindowResolution] = [:]
         result.reserveCapacity(anchors.count)
         for (trackingID, anchor) in anchors {
@@ -445,6 +486,7 @@ final class WindowTracker: ObservableObject {
             return .incomplete
         }
         return inspectInformation(
+            windowID: windowID,
             from: info,
             anchor: anchor,
             expectedProcessID: expectedProcessID,
@@ -453,18 +495,20 @@ final class WindowTracker: ObservableObject {
     }
 
     private static func inspectInformation(
+        windowID: CGWindowID,
         from info: [String: Any],
         anchor: WindowAnchor,
         expectedProcessID: pid_t?,
         role: WindowTrackingInspectionRole
     ) -> InspectionResult {
         guard
-            let idNumber = info[kCGWindowNumber as String] as? NSNumber,
             let ownerPIDNumber = info[kCGWindowOwnerPID as String] as? NSNumber,
             let layerNumber = info[kCGWindowLayer as String] as? NSNumber,
+            let processID = WindowDescriptionNumber.integer(ownerPIDNumber), processID > 0,
+            let layer = WindowDescriptionNumber.integer(layerNumber),
             let quartzRect = bounds(from: info)
         else { return .incomplete }
-        guard layerNumber.intValue == 0 else { return .mismatch(.identity) }
+        guard layer == 0 else { return .mismatch(.identity) }
         guard [quartzRect.minX, quartzRect.minY, quartzRect.width, quartzRect.height]
             .allSatisfy(\.isFinite),
               quartzRect.width >= 1,
@@ -474,8 +518,6 @@ final class WindowTracker: ObservableObject {
             return .mismatch(.identity)
         }
 
-        let processID = pid_t(ownerPIDNumber.int32Value)
-        guard processID != 0 else { return .incomplete }
         if let expectedProcessID, expectedProcessID != processID {
             return .mismatch(.identity)
         }
@@ -519,7 +561,7 @@ final class WindowTracker: ObservableObject {
         }
         return .found(InspectedWindow(
             frame: TrackedWindowFrame(
-                windowID: CGWindowID(idNumber.uint32Value),
+                windowID: windowID,
                 processID: processID,
                 appKitFrame: ScreenCoordinates.appKitRect(fromQuartz: quartzRect),
                 isOnScreen: isOnScreen
@@ -535,24 +577,25 @@ final class WindowTracker: ObservableObject {
         anchor: WindowAnchor,
         lookup: RefreshLookup
     ) -> RebindResult {
-        guard let list = lookup.allWindows() else { return .uncertain }
+        guard let batch = lookup.rebindCandidates() else { return .uncertain }
 
-        let matches = list.compactMap { info -> InspectedWindow? in
+        var match: InspectedWindow?
+        for info in batch.candidates(for: anchor.windowTitle) {
+            guard let number = info[kCGWindowNumber as String] as? NSNumber,
+                  let windowID = WindowDescriptionNumber.windowID(number) else { continue }
             guard case .found(let candidate) = inspectInformation(
+                windowID: windowID,
                 from: info,
                 anchor: anchor,
                 expectedProcessID: nil,
                 role: .automaticRebindCandidate
-            ) else { return nil }
-            // Rebinding to a hidden/off-Space window is not verifiable enough for automatic
-            // placement. The user can bring it forward and BlurFollow will retry.
-            return candidate.frame.isOnScreen ? candidate : nil
+            ), candidate.frame.isOnScreen else { continue }
+            // Never use geometry to break a tie between two candidates.
+            guard match == nil else { return .unavailable }
+            match = candidate
         }
-
-        // Geometry is never an identity proof. Multiple same-app/title windows require an explicit
-        // user selection rather than an automatic rebind.
-        guard matches.count == 1 else { return .unavailable }
-        return .found(matches[0])
+        guard let match, !batch.ambiguousIDs.contains(match.frame.windowID) else { return .unavailable }
+        return .found(match)
     }
 
     /// Recovers a targeted lookup whose record was partial from the complete list without running
@@ -568,19 +611,16 @@ final class WindowTracker: ObservableObject {
         guard windowID != kCGNullWindowID, expectedProcessID != 0 else {
             return .incomplete
         }
-        guard let list = lookup.allWindows() else { return .incomplete }
-
-        let exactDescriptions = list.filter { information in
-            guard let number = information[kCGWindowNumber as String] as? NSNumber else {
-                return false
-            }
-            return CGWindowID(number.uint32Value) == windowID
+        let description: [String: Any]
+        switch lookup.completeInformation(for: windowID) {
+        case .found(let info): description = info
+        case .absent: return .missing
+        case .uncertain: return .incomplete
         }
-        guard !exactDescriptions.isEmpty else { return .missing }
-        guard exactDescriptions.count == 1 else { return .incomplete }
 
         let inspected = inspectInformation(
-            from: exactDescriptions[0],
+            windowID: windowID,
+            from: description,
             anchor: anchor,
             expectedProcessID: expectedProcessID,
             role: role
