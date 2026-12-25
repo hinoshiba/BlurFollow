@@ -1335,6 +1335,49 @@ enum TextFollowFrameGeometry {
     /// is exhausted, recognition fails closed instead of publishing an incomplete empty match set.
     static let frameRegexExecutionLimitNanoseconds: UInt64 = 50_000_000
 
+    private struct PlacementKey: Hashable {
+        let input: TextMatchInput
+        let padding: Double
+    }
+
+    /// All rules here belong to one captured frame. Reuse identical work
+    /// across rule IDs and appearance choices, never across frames. Keep
+    /// recognized text out of the keys and keep one deadline for the frame.
+    static func matchesByRule(
+        blocks: [TextFollowRecognizedBlock],
+        specifications: [TextFollowProcessingSpecification],
+        imageSize: CGSize,
+        contentPixelRect: CGRect,
+        appearanceScale: CGFloat,
+        regexDeadline: UInt64 = TextPatternMatcher.deadline(
+            afterNanoseconds: frameRegexExecutionLimitNanoseconds
+        )
+    ) -> [UUID: [UnitRect]]? {
+        var result: [UUID: [UnitRect]] = [:]
+        result.reserveCapacity(specifications.count)
+        var placements: [PlacementKey: [UnitRect]] = [:]
+        for specification in specifications {
+            let key = PlacementKey(input: specification.matcher.input, padding: specification.padding)
+            if let previous = placements[key] {
+                if key.input.mode == .regex, !blocks.isEmpty,
+                   DispatchTime.now().uptimeNanoseconds >= regexDeadline { return nil }
+                result[specification.ruleID] = previous
+                continue
+            }
+            guard let rects = matchingNormalizedRects(
+                blocks: blocks,
+                matcher: specification.matcher,
+                imageSize: imageSize,
+                contentPixelRect: contentPixelRect,
+                paddingPixels: CGFloat(specification.padding) * appearanceScale,
+                regexDeadlineUptimeNanoseconds: regexDeadline
+            ) else { return nil }
+            if specifications.count > 1 { placements[key] = rects }
+            result[specification.ruleID] = rects
+        }
+        return result
+    }
+
     /// An unavailable result must keep the preview covered. A successful
     /// empty scan is reserved for a usable frame with no applicable matches.
     static func matchingNormalizedRects(
@@ -3767,22 +3810,10 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
                 normalizedBoundingBox: observation.boundingBox
             )
         }
-        var result: [UUID: [UnitRect]] = [:]
-        result.reserveCapacity(input.specifications.count)
-        let regexDeadline = TextPatternMatcher.deadline(
-            afterNanoseconds: TextFollowFrameGeometry.frameRegexExecutionLimitNanoseconds
-        )
-        for specification in input.specifications {
-            guard let rects = TextFollowFrameGeometry.matchingNormalizedRects(
-                blocks: blocks,
-                matcher: specification.matcher,
-                imageSize: imageSize,
-                contentPixelRect: contentPixelRect,
-                paddingPixels: CGFloat(specification.padding) * appearanceScale,
-                regexDeadlineUptimeNanoseconds: regexDeadline
-            ) else { return .failed }
-            result[specification.ruleID] = rects
-        }
+        guard let result = TextFollowFrameGeometry.matchesByRule(
+            blocks: blocks, specifications: input.specifications, imageSize: imageSize,
+            contentPixelRect: contentPixelRect, appearanceScale: appearanceScale
+        ) else { return .failed }
         return .success(result)
     }
 
