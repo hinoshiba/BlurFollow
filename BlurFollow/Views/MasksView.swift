@@ -373,6 +373,10 @@ private struct MaskEditorCard: View {
             switch result {
             case .success(let selection):
                 guard var current = store.regions.first(where: { $0.id == region.id }) else { return }
+                guard store.validateSelection(selection.candidate.anchor) else {
+                    reconnectMessage = store.recoveryIssue
+                    return
+                }
                 current.windowAnchor = selection.candidate.anchor
                 tracker.bind(selection.candidate, to: current.id)
                 store.update(current)
@@ -717,6 +721,10 @@ private struct TextFollowRuleEditorCard: View {
             switch result {
             case .success(let selection):
                 guard var current = store.textRules.first(where: { $0.id == rule.id }) else { return }
+                guard store.validateSelection(selection.candidate.anchor) else {
+                    reconnectMessage = store.recoveryIssue
+                    return
+                }
                 current.windowAnchor = selection.candidate.anchor
                 store.updateTextRule(current)
                 textFollow.connect(selection, to: current.id)

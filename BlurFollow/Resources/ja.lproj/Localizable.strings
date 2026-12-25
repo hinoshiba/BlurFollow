@@ -314,3 +314,5 @@
 "Preview covered — check the source, masks, and Text Follow" = "プレビューを全面カバー中です。対象、マスク、文字追従を確認してください";
 "Reconnect Text Follow or wait for its scan to complete" = "文字追従を再接続するか、スキャン完了を待ってください";
 "Text scan active · no current matches" = "文字スキャン動作中・現在の一致なし";
+"The mask change was rejected. Review every mask before sharing." = "マスクの変更を反映できませんでした。共有する前にすべてのマスクを確認してください。";
+"The selection could not be used. Select a different area or window." = "選択した対象を使用できませんでした。別の領域またはウィンドウを選んでください。";

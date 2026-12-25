@@ -202,6 +202,7 @@ struct DashboardView: View {
     }
 
     private func addDisplayPin() {
+        transientMessage = nil
         selector.select(on: NSScreen.screens.map(\.frame)) { rect in
             guard let rect, let screen = NSScreen.bestMatch(for: rect) else { return }
             let region = MaskRegion(
@@ -218,7 +219,7 @@ struct DashboardView: View {
                 region,
                 hasUnlimitedAccess: purchases.hasUnlimitedAccess
             ) != nil else {
-                unlimitedMasksTrigger = .displayPin
+                handleCreationFailure(for: .displayPin)
                 return
             }
         }
@@ -230,6 +231,10 @@ struct DashboardView: View {
         picker.pickWindow { result in
             switch result {
             case .success(let selection):
+                guard store.validateSelection(selection.candidate.anchor) else {
+                    returnTarget.restore()
+                    return
+                }
                 let windowFrame = selection.candidate.appKitFrame
                 selector.select(on: [windowFrame]) { rect in
                     defer { returnTarget.restore() }
@@ -248,7 +253,7 @@ struct DashboardView: View {
                         region,
                         hasUnlimitedAccess: purchases.hasUnlimitedAccess
                     ) else {
-                        unlimitedMasksTrigger = .windowPin
+                        handleCreationFailure(for: .windowPin)
                         return
                     }
                     tracker.bind(selection.candidate, to: addedRegion.id)
@@ -281,7 +286,7 @@ struct DashboardView: View {
                     rule,
                     hasUnlimitedAccess: purchases.hasUnlimitedAccess
                 ) else {
-                    unlimitedMasksTrigger = .textFollowRule
+                    handleCreationFailure(for: .textFollowRule)
                     return
                 }
                 textFollow.connect(selection, to: addedRule.id)
@@ -290,6 +295,15 @@ struct DashboardView: View {
                 if case .cancelled = error { return }
                 transientMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func handleCreationFailure(for trigger: UnlimitedMasksTrigger) {
+        guard let kind = planKind(for: trigger) else { return }
+        if purchases.canCreateMask(kind: kind, usage: store.planUsage) {
+            transientMessage = String(localized: "The selection could not be used. Select a different area or window.")
+        } else {
+            unlimitedMasksTrigger = trigger
         }
     }
 
