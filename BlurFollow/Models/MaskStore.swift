@@ -347,10 +347,7 @@ final class MaskStore: ObservableObject {
             case .rotate:
                 if let current = try Self.readIfPresent(storageURL) {
                     // Preserve the previous recovery point on an identical save.
-                    if current == next {
-                        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageURL.path)
-                        return true
-                    }
+                    if current == next { return true }
                     // Copy exactly the bytes that passed validation.
                     if (try? Self.decode(current)) != nil {
                         try Self.write(current, to: backupURL)
@@ -396,22 +393,45 @@ final class MaskStore: ObservableObject {
         // Propagate I/O errors separately from invalid JSON. A temporary read
         // failure must not allow a blank store to replace existing masks.
         let data = try readIfPresent(primary)
-        if let data, let snapshot = try? decode(data) { return (snapshot, false) }
+        if let data, let snapshot = try? decode(data) {
+            // A valid primary normally leaves the backup unopened indefinitely.
+            // Upgrade its permissions too, without reading it or blocking a
+            // usable primary if the backup is inaccessible.
+            try? openIfPresent(backup)?.close()
+            return (snapshot, false)
+        }
         if let saved = try readIfPresent(backup) { return (try? decode(saved), true) }
         // Only two absent files mean first launch.
         return (nil, data != nil)
     }
 
     private static func readIfPresent(_ url: URL) throws -> Data? {
-        do {
-            let current = URL(fileURLWithPath: url.path)
-            guard try current.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                throw CocoaError(.fileReadUnknown)
-            }
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
+        guard let file = try openIfPresent(url) else { return nil }
+        defer { try? file.close() }
+        // Treat an empty file as a damaged snapshot requiring review.
+        return try file.readToEnd() ?? Data()
+    }
+
+    private static func openIfPresent(_ url: URL) throws -> FileHandle? {
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw CocoaError(.fileReadUnknown)
         }
-        return try Data(contentsOf: url)
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
+
+        // Older copies can contain private titles and patterns. Restrict only
+        // our own unshared file, on the same descriptor used to read it. Never
+        // add write permission or change the target of another directory entry.
+        if info.st_uid == geteuid(), info.st_nlink == 1,
+           info.st_mode & 0o400 != 0, info.st_mode & 0o077 != 0 {
+            // A read-only volume must still allow recovery. Retry on the next open.
+            _ = fchmod(file.fileDescriptor, info.st_mode & 0o600)
+        }
+        return file
     }
 
     private static func decode(_ data: Data) throws -> Snapshot {
