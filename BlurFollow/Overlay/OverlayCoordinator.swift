@@ -1,14 +1,65 @@
 import AppKit
 import Combine
 
+/// Rebuild the list of active masks when settings change.
+/// Keep each fallback position tied to its original window selection.
+struct OverlayRefreshState {
+    private var configuredIDs: Set<UUID> = []
+    private var positions: [UUID: (anchor: WindowAnchor, frame: CGRect)] = [:]
+    private(set) var activeRegions: [MaskRegion] = []
+    private(set) var windowAnchors: [UUID: WindowAnchor] = [:]
+
+    mutating func configure(_ regions: [MaskRegion], masksEnabled: Bool) -> Set<UUID> {
+        // A slider or mask move can change at pointer frequency. If every
+        // region is active and still targets the same source, reuse the index.
+        if masksEnabled, configuredIDs.count == regions.count, activeRegions.count == regions.count,
+           regions.indices.allSatisfy({ i in
+               regions[i].isEnabled && regions[i].id == activeRegions[i].id &&
+                   regions[i].mode == activeRegions[i].mode &&
+                   regions[i].windowAnchor == activeRegions[i].windowAnchor
+           }) {
+            activeRegions = regions
+            return []
+        }
+        let ids = Set(regions.map(\.id))
+        let removed = configuredIDs.subtracting(ids)
+        configuredIDs = ids
+        activeRegions = masksEnabled ? regions.filter(\.isEnabled) : []
+        windowAnchors.removeAll(keepingCapacity: true)
+        for id in removed { positions[id] = nil }
+        for region in regions {
+            if let saved = positions[region.id], region.mode != .window || saved.anchor != region.windowAnchor {
+                positions[region.id] = nil
+            }
+            if masksEnabled, region.isEnabled, region.mode == .window, let anchor = region.windowAnchor {
+                windowAnchors[region.id] = anchor
+            }
+        }
+        return removed
+    }
+
+    mutating func remember(_ frame: CGRect, for id: UUID) {
+        guard let anchor = windowAnchors[id], positions[id]?.frame != frame else { return }
+        positions[id] = (anchor, frame)
+    }
+
+    func lastKnownFrame(for id: UUID) -> CGRect? { positions[id]?.frame }
+}
+
 @MainActor
 final class OverlayCoordinator: ObservableObject {
+    // Preserve the initial settings refresh before the main window appears.
+    private enum Phase { case prepared, running, stopped }
+
     @Published private(set) var editingRegionID: UUID?
+    var isPolling: Bool { timer?.isValid == true }
 
     private let store: MaskStore
     private let tracker: WindowTracker
     private var panels: [UUID: MaskOverlayPanel] = [:]
-    private var lastKnownWindowFrames: [UUID: CGRect] = [:]
+    private var phase = Phase.prepared
+    private var refreshState = OverlayRefreshState()
+    private var coverLastPositionEnabled = false
     private var timer: Timer?
     private var escapeMonitor: Any?
     private weak var keyWindowBeforeEditing: NSWindow?
@@ -21,7 +72,7 @@ final class OverlayCoordinator: ObservableObject {
         store.$regions
             .combineLatest(store.$masksEnabled, store.$coverLastPositionEnabled)
             .sink { [weak self] regions, masksEnabled, coverLastPositionEnabled in
-                self?.refresh(
+                self?.configure(
                     regions: regions,
                     masksEnabled: masksEnabled,
                     coverLastPositionEnabled: coverLastPositionEnabled
@@ -39,27 +90,39 @@ final class OverlayCoordinator: ObservableObject {
     }
 
     func start() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            // This timer is installed only on RunLoop.main. Running synchronously avoids a queue of
-            // MainActor tasks building up behind pointer or window-drag events and then "catching up".
-            MainActor.assumeIsolated { self?.refresh() }
+        guard phase != .running else { return }
+        phase = .running
+        updateTimer()
+        refresh()
+    }
+
+    private func updateTimer() {
+        guard phase == .running, !refreshState.activeRegions.isEmpty else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard !isPolling else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            // The main run loop executes this synchronously to avoid queuing
+            // work behind pointer and window drag events.
+            MainActor.assumeIsolated { self.refresh() }
         }
         timer.tolerance = 1.0 / 240.0
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        refresh()
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        phase = .stopped
+        updateTimer()
         endEditing()
         panels.values.forEach { $0.hideIfNeeded() }
     }
 
     func beginEditing(regionID: UUID) {
-        guard store.masksEnabled,
+        guard phase != .stopped, store.masksEnabled,
               let region = store.regions.first(where: { $0.id == regionID }),
               region.isEnabled else { return }
 
@@ -94,53 +157,39 @@ final class OverlayCoordinator: ObservableObject {
         keyWindowBeforeEditing = nil
     }
 
-    func refresh() {
-        refresh(
-            regions: store.regions,
-            masksEnabled: store.masksEnabled,
-            coverLastPositionEnabled: store.coverLastPositionEnabled
-        )
-    }
-
-    private func refresh(
+    private func configure(
         regions: [MaskRegion],
         masksEnabled: Bool,
         coverLastPositionEnabled: Bool
     ) {
-        let desiredIDs = Set(regions.map(\.id))
-        if let editingRegionID, !desiredIDs.contains(editingRegionID) {
+        // Published values arrive before the store properties change. Use the
+        // supplied snapshot so a re-enabled mask is restored synchronously.
+        let removed = refreshState.configure(regions, masksEnabled: masksEnabled)
+        self.coverLastPositionEnabled = coverLastPositionEnabled
+        if let editingRegionID, !refreshState.activeRegions.contains(where: { $0.id == editingRegionID }) {
             endEditing()
         }
-        for (id, panel) in panels where !desiredIDs.contains(id) {
-            panel.close()
-            panels[id] = nil
-            lastKnownWindowFrames[id] = nil
+        for id in removed {
+            panels.removeValue(forKey: id)?.close()
             tracker.unbind(regionID: id)
         }
-
-        guard masksEnabled else {
-            endEditing()
-            panels.values.forEach { $0.hideIfNeeded() }
-            return
+        for region in regions where !masksEnabled || !region.isEnabled {
+            panels[region.id]?.hideIfNeeded()
         }
+        updateTimer()
+        refresh()
+    }
 
-        // Query each distinct WindowServer ID at most once per tick, even when several masks follow
-        // the same source window. Display Pins do not need WindowServer metadata at all.
-        let trackedWindowFrames = tracker.frames(for: regions.filter {
-            $0.isEnabled && $0.mode == .window
-        })
-
-        for region in regions {
-            guard region.isEnabled else {
-                if editingRegionID == region.id { endEditing() }
-                panels[region.id]?.hideIfNeeded()
-                continue
-            }
-
+    func refresh() {
+        guard phase != .stopped, !refreshState.activeRegions.isEmpty else { return }
+        // Query each distinct WindowServer ID at most once per tick.
+        let anchors = refreshState.windowAnchors
+        let trackedWindowFrames = anchors.isEmpty ? [:] : tracker.frames(for: anchors)
+        for region in refreshState.activeRegions {
             let panel = panels[region.id] ?? {
                 let panel = MaskOverlayPanel(region: region)
-                panel.onMoveEnded = { [weak self] frame in
-                    self?.commitMove(regionID: region.id, proposedFrame: frame)
+                panel.onMoveEnded = { [weak self, id = region.id] frame in
+                    self?.commitMove(regionID: id, proposedFrame: frame)
                 }
                 panels[region.id] = panel
                 return panel
@@ -170,7 +219,7 @@ final class OverlayCoordinator: ObservableObject {
                 if let tracked = trackedWindowFrames[region.id] {
                     if tracked.isOnScreen {
                         let frame = region.normalizedRect.rect(in: tracked.appKitFrame)
-                        lastKnownWindowFrames[region.id] = tracked.appKitFrame
+                        refreshState.remember(tracked.appKitFrame, for: region.id)
                         panel.update(
                             region: region,
                             frame: frame,
@@ -187,7 +236,7 @@ final class OverlayCoordinator: ObservableObject {
                         store.setTrackingState(.unavailable, for: region.id)
                     }
                 } else if coverLastPositionEnabled,
-                          let savedFrame = lastKnownWindowFrames[region.id]
+                          let savedFrame = refreshState.lastKnownFrame(for: region.id)
                             ?? region.windowAnchor.map({
                                 ScreenCoordinates.appKitRect(fromQuartz: $0.initialFrame.cgRect)
                             }) {
