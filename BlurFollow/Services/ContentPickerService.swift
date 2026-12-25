@@ -1,10 +1,19 @@
 import AppKit
 import Combine
 import ScreenCaptureKit
+import os
 
-struct PickedWindow: @unchecked Sendable {
+/// The system filter has no Sendable annotation. Hand the exact picker
+/// reference to the main actor without inspecting or mutating it in the
+/// delegate. The app treats it as read-only for the lifetime of the capture.
+private struct PickerFilter: @unchecked Sendable {
+    let value: SCContentFilter
+}
+
+struct PickedWindow: Sendable {
     let candidate: WindowCandidate
-    let filter: SCContentFilter
+    fileprivate let selection: PickerFilter
+    var filter: SCContentFilter { selection.value }
 }
 
 struct ContentPickerRequestToken: Hashable, Sendable {
@@ -88,15 +97,19 @@ enum ContentPickerError: LocalizedError {
 
 /// Owns Apple's system content picker. The picker grants access to the exact content the user chose
 /// and avoids building a look-alike privacy dialog inside the app.
+@MainActor
 final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPickerObserver {
     @Published private(set) var isPicking = false
     @Published private(set) var lastError: String?
 
     private var completion: ((Result<PickedWindow, ContentPickerError>) -> Void)?
     private var requestToken: ContentPickerRequestToken?
+    // External owner tokens can be reused. Give each actual presentation a
+    // separate identifier that delegate callbacks can read on any queue.
+    private nonisolated let presentation = OSAllocatedUnfairLock<UUID?>(initialState: nil)
     private var resolutionTask: Task<Void, Never>?
     private var discardActiveRequest = false
-    private let presentPicker: () -> Void
+    private let presentPicker: @MainActor () -> Void
     private let preflightScreenCaptureAccess: () -> Bool
     private let requestScreenCaptureAccess: () -> Bool
     private let requiresLegacyScreenCaptureAccess: () -> Bool
@@ -105,7 +118,7 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
     private let onAccessDenied: @MainActor () -> Void
 
     init(
-        presentPicker: @escaping () -> Void = {
+        presentPicker: @escaping @MainActor () -> Void = {
             NSApp.activate(ignoringOtherApps: true)
             SCContentSharingPicker.shared.present(using: .window)
         },
@@ -146,7 +159,6 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         SCContentSharingPicker.shared.remove(self)
     }
 
-    @MainActor
     @discardableResult
     func pickWindow(
         requestToken: ContentPickerRequestToken = ContentPickerRequestToken(),
@@ -175,11 +187,11 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         self.completion = completion
         isPicking = true
         lastError = nil
+        presentation.withLock { $0 = UUID() }
         presentPicker()
         return requestToken
     }
 
-    @MainActor
     @discardableResult
     func cancelRequest(_ requestToken: ContentPickerRequestToken) -> Bool {
         guard isPicking, self.requestToken == requestToken else { return false }
@@ -202,61 +214,61 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         return true
     }
 
-    func contentSharingPicker(
+    nonisolated func contentSharingPicker(
         _ picker: SCContentSharingPicker,
         didCancelFor stream: SCStream?
     ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if self.discardActiveRequest { self.finishDiscardedRequest() }
-            else { self.cancelActiveRequest() }
+        deliverToActiveRequest { service in
+            service.cancelActiveRequest()
         }
     }
 
-    func contentSharingPicker(
+    nonisolated func contentSharingPicker(
         _ picker: SCContentSharingPicker,
         didUpdateWith filter: SCContentFilter,
         for stream: SCStream?
     ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            // The shared picker can report a Control Center selection that BlurFollow did not
-            // initiate. Such a callback must not clear this app's denial recovery state.
-            guard self.requestToken != nil, self.isPicking else { return }
-            if self.discardActiveRequest { self.finishDiscardedRequest() }
-            else {
-                self.onPickerAuthorization()
-                self.startResolution(for: filter)
-            }
+        let selection = PickerFilter(value: filter)
+        deliverToActiveRequest { service in
+            service.onPickerAuthorization()
+            service.startResolution(for: selection)
         }
     }
 
-    func contentSharingPickerStartDidFailWithError(_ error: Error) {
-        Task { @MainActor [weak self] in
-            guard let self, let requestToken = self.requestToken else { return }
-            if self.discardActiveRequest {
-                self.finishDiscardedRequest()
-                return
-            }
+    nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        deliverToActiveRequest { service in
+            guard let requestToken = service.requestToken else { return }
             if ScreenCapturePermission.isUserDeclinedError(error) {
-                self.onAccessDenied()
-                self.finish(.failure(.pickerPermissionDenied), requestToken: requestToken)
+                service.onAccessDenied()
+                service.finish(.failure(.pickerPermissionDenied), requestToken: requestToken)
             } else {
-                self.finish(.failure(.system(error)), requestToken: requestToken)
+                service.finish(.failure(.system(error)), requestToken: requestToken)
             }
         }
     }
 
-    @MainActor
-    private func startResolution(for filter: SCContentFilter) {
+    /// The shared picker can also report external actions. Ignore callbacks
+    /// received while idle or queued for a presentation that already finished.
+    private nonisolated func deliverToActiveRequest(
+        _ handle: @escaping @MainActor @Sendable (ContentPickerService) -> Void
+    ) {
+        guard let expected = presentation.withLock({ $0 }) else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.presentation.withLock({ $0 == expected }) else { return }
+            if self.discardActiveRequest { self.finishDiscardedRequest() }
+            else { handle(self) }
+        }
+    }
+
+    private func startResolution(for selection: PickerFilter) {
         guard let requestToken, isPicking else { return }
         resolutionTask?.cancel()
         resolutionTask = Task { [weak self] in
             let result: Result<PickedWindow, ContentPickerError>
             do {
-                let candidate = try await Self.resolveWindow(for: filter)
+                let candidate = try await Self.resolveWindow(for: selection.value)
                 try Task.checkCancellation()
-                result = .success(PickedWindow(candidate: candidate, filter: filter))
+                result = .success(PickedWindow(candidate: candidate, selection: selection))
             } catch is CancellationError {
                 return
             } catch let error as ContentPickerError {
@@ -269,16 +281,15 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         }
     }
 
-    @MainActor
     private func cancelActiveRequest() {
         guard let requestToken else { return }
         resolutionTask?.cancel()
         finish(.failure(.cancelled), requestToken: requestToken)
     }
 
-    @MainActor
     private func finishDiscardedRequest() {
         guard discardActiveRequest else { return }
+        presentation.withLock { $0 = nil }
         requestToken = nil
         discardActiveRequest = false
         resolutionTask?.cancel()
@@ -288,12 +299,12 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         lastError = nil
     }
 
-    @MainActor
     private func finish(
         _ result: Result<PickedWindow, ContentPickerError>,
         requestToken: ContentPickerRequestToken
     ) {
         guard self.requestToken == requestToken else { return }
+        presentation.withLock { $0 = nil }
         self.requestToken = nil
         discardActiveRequest = false
         resolutionTask = nil
@@ -325,16 +336,19 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         // macOS 14–15.1 does not expose includedWindows on SCContentFilter. Never guess from the
         // nearest window: two same-sized browser windows can overlap, and a wrong identity would
         // attach a privacy mask to the wrong content. Accept one exact geometry match only.
+        return try await resolveLegacyWindow(in: filter.contentRect)
+    }
+
+    private nonisolated static func resolveLegacyWindow(in filterRect: CGRect) async throws -> WindowCandidate {
+        guard filterRect.width > 1, filterRect.height > 1 else {
+            throw ContentPickerError.noWindow
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(
             true,
             onScreenWindowsOnly: true
         )
         let windows = content.windows.filter { window in
             window.windowLayer == 0 && window.owningApplication?.bundleIdentifier != Bundle.main.bundleIdentifier
-        }
-        let filterRect = filter.contentRect
-        guard filterRect.width > 1, filterRect.height > 1 else {
-            throw ContentPickerError.noWindow
         }
         let exactMatches = windows.filter { window in
             let rect = window.frame
@@ -349,7 +363,7 @@ final class ContentPickerService: NSObject, ObservableObject, SCContentSharingPi
         return candidate(from: window)
     }
 
-    private static func candidate(from window: SCWindow) -> WindowCandidate {
+    private nonisolated static func candidate(from window: SCWindow) -> WindowCandidate {
         let application = window.owningApplication
         let title = window.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return WindowCandidate(

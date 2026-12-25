@@ -1809,6 +1809,8 @@ struct TextFollowLatestFrameMailbox<Value> {
     }
 }
 
+extension TextFollowLatestFrameMailbox.Item: Sendable where Value: Sendable {}
+
 enum TextFollowEventPhase: Int, Equatable, Sendable {
     case scanning
     case result
@@ -2496,7 +2498,8 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
     private let stateLock = NSLock()
     private var generation: UInt64 = 0
     private var specifications: [TextFollowProcessingSpecification] = []
-    private var streamIdentifier: ObjectIdentifier?
+    private var registration = CaptureStreamRegistration()
+    private var streamIdentifier: ObjectIdentifier? { registration.active?.objectID }
     private var configuredOutputPixelSize: TextFollowCaptureSizePolicy.PixelSize
     private var configurationUpdateTargetPixelSize: TextFollowCaptureSizePolicy.PixelSize?
     private var configurationUpdateSourceSize: CGSize?
@@ -2529,6 +2532,8 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
     private struct ActiveRecognitionRequest {
         let request: VNRecognizeTextRequest
         let watchdogKey: TextFollowRecognitionWatchdogKey
+        let workerLease: TextFollowRecognitionWorkerLease
+        let mailboxItem: TextFollowLatestFrameMailbox<FrameInput>.Item
     }
 
     private enum RecognitionOutcome {
@@ -2561,7 +2566,23 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
     /// dirty frame was still being hashed and had not yet invalidated the mailbox.
     private let frameAssessmentPublicationLock = NSLock()
 
+    /// Only the main actor replaces the stream. Worker callbacks look it up
+    /// under stateLock using the registration from when the work was scheduled.
+    /// Invalidation retires the token before the main actor detaches it.
     private var stream: SCStream?
+
+    private func activeRegistration(for stream: SCStream) -> CaptureStreamRegistration.Token? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return registration.token(for: ObjectIdentifier(stream))
+    }
+
+    private func activeStream(for token: CaptureStreamRegistration.Token) -> SCStream? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard registration.active === token else { return nil }
+        return stream
+    }
 
     var currentGeneration: UInt64 {
         stateLock.lock()
@@ -2620,6 +2641,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         super.init()
     }
 
+    @MainActor
     func setActive(
         specifications: [TextFollowProcessingSpecification],
         shouldCapture: Bool
@@ -2635,7 +2657,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             // Retire the old callback identity atomically with its generation. Otherwise an old
             // stream can seed the new generation's fingerprint baseline before stopStream runs.
             preservePendingConfigurationForFreshStream()
-            streamIdentifier = nil
+            registration.invalidate()
             streamStartupWatchdog.cancel()
             streamHeartbeat.cancel()
             streamInterruptionWatchdog.cancel()
@@ -2667,13 +2689,14 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         }
     }
 
+    @MainActor
     func requestFreshFrame() {
         frameAssessmentPublicationLock.lock()
         stateLock.lock()
         generation &+= 1
         failed = false
         preservePendingConfigurationForFreshStream()
-        streamIdentifier = nil
+        registration.invalidate()
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()
@@ -2695,12 +2718,13 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         ))
     }
 
+    @MainActor
     func invalidate() {
         frameAssessmentPublicationLock.lock()
         stateLock.lock()
         generation &+= 1
         specifications = []
-        streamIdentifier = nil
+        registration.invalidate()
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()
@@ -2718,6 +2742,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         stopStream()
     }
 
+    @MainActor
     @discardableResult
     private func startStream() -> Bool {
         guard stream == nil else { return true }
@@ -2740,7 +2765,8 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
 
         stateLock.lock()
         let currentGeneration = generation
-        streamIdentifier = ObjectIdentifier(stream)
+        let token = registration.attach(stream)
+        self.stream = stream
         configuredOutputPixelSize = pendingFreshConfiguration?.targetPixelSize
             ?? TextFollowCaptureSizePolicy.outputPixelSize(
                 sourceSize: configuredSourceSize,
@@ -2759,9 +2785,8 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         streamInterruptionWatchdog.cancel()
         let startupWatchdogKey = streamStartupWatchdog.begin(generation: currentGeneration)
         stateLock.unlock()
-        self.stream = stream
-        stream.startCapture { [weak self, weak stream] error in
-            guard let self, let stream, let error else { return }
+        stream.startCapture { [weak self] error in
+            guard let error, let self, let stream = self.activeStream(for: token) else { return }
             self.publishFailure(for: stream, error: error)
         }
         armFirstUsableFrameWatchdog(
@@ -2771,10 +2796,11 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         return true
     }
 
+    @MainActor
     private func stopStream() {
         guard let stream else { return }
-        self.stream = nil
         stateLock.lock()
+        self.stream = nil
         if streamIdentifier == ObjectIdentifier(stream) {
             if let configurationUpdateTargetPixelSize,
                let configurationUpdateSourceSize {
@@ -2783,7 +2809,6 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
                     targetPixelSize: configurationUpdateTargetPixelSize
                 )
             }
-            streamIdentifier = nil
             streamStartupWatchdog.cancel()
             streamHeartbeat.cancel()
             streamInterruptionWatchdog.cancel()
@@ -2793,9 +2818,14 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             pendingConfigurationSourceSize = nil
             awaitedOutputPixelSize = nil
         }
+        registration.detach()
         stateLock.unlock()
-        stream.stopCapture { _ in
+        // Keep this exact, retired output alive until stop finishes.
+        let removeOutput: @MainActor @Sendable () -> Void = {
             try? stream.removeStreamOutput(self, type: .screen)
+        }
+        stream.stopCapture { _ in
+            Task { @MainActor in removeOutput() }
         }
     }
 
@@ -3078,8 +3108,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             sequence: sequence,
             payload: .scanning(ruleIDs: ruleIDs)
         ))
-        Self.captureQueue.async { [weak self, weak stream] in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return true }
+        Self.captureQueue.async { [weak self] in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.applyCaptureConfiguration(
                 sourceSize: observedSourceSize,
                 targetPixelSize: requestedPixelSize,
@@ -3116,8 +3147,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             filter: filter,
             outputPixelSize: targetPixelSize
         )
-        stream.updateConfiguration(configuration) { [weak self, weak stream] error in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return }
+        stream.updateConfiguration(configuration) { [weak self] error in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.captureConfigurationDidFinish(
                 error: error,
                 sourceSize: targetSourceSize,
@@ -3142,8 +3174,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         let delay = DispatchTimeInterval.nanoseconds(
             Int(Self.configurationUpdateTimeoutNanoseconds)
         )
-        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak stream] in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return }
+        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.timeoutCaptureConfigurationIfPending(
                 sourceSize: targetSourceSize,
                 stream: stream,
@@ -3176,7 +3209,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         failed = true
         let currentGeneration = generation
         let ruleIDs = specifications.map(\.ruleID)
-        let failedStreamIdentifier = streamIdentifier
+        let failedRegistration = registration.active
         let recoveryConfiguration: PendingFreshStreamConfiguration
         if let pendingSourceSize = pendingConfigurationSourceSize,
            let pendingPixelSize = TextFollowCaptureSizePolicy.outputPixelSize(
@@ -3197,7 +3230,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             )
         }
         pendingFreshStreamConfiguration = recoveryConfiguration
-        streamIdentifier = nil
+        registration.invalidate()
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()
@@ -3217,7 +3250,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         ))
         scheduleStreamFailureRecovery(
             generation: currentGeneration,
-            failedStreamIdentifier: failedStreamIdentifier,
+            failedRegistration: failedRegistration,
             shouldRetry: !ruleIDs.isEmpty
         )
     }
@@ -3328,10 +3361,11 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
 
         switch result {
         case .scheduled(let ticket):
-            Task { @MainActor [weak self, weak stream] in
+            guard let token = activeRegistration(for: stream) else { return }
+            Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: ticket.delayNanoseconds) }
                 catch { return }
-                guard let self, let stream else { return }
+                guard let self, let stream = self.activeStream(for: token) else { return }
                 self.performScheduledCaptureConfigurationRetry(
                     ticket,
                     sourceSize: targetSourceSize,
@@ -3386,8 +3420,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         stream: SCStream,
         generation expectedGeneration: UInt64
     ) {
-        Task { @MainActor [weak self, weak stream] in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return }
+        Task { @MainActor [weak self] in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.performStopAfterExhaustedCaptureConfigurationRetries(
                 sourceSize: targetSourceSize,
                 targetPixelSize: targetPixelSize,
@@ -3418,12 +3453,12 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         }
         failed = true
         let ruleIDs = specifications.map(\.ruleID)
-        let failedStreamIdentifier = streamIdentifier
+        let failedRegistration = registration.active
         pendingFreshStreamConfiguration = PendingFreshStreamConfiguration(
             sourceSize: targetSourceSize,
             targetPixelSize: targetPixelSize
         )
-        streamIdentifier = nil
+        registration.invalidate()
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()
@@ -3443,7 +3478,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             sequence: sequence,
             payload: .cleared(ruleIDs: ruleIDs, reason: .failed)
         ))
-        detachFailedStream(matching: failedStreamIdentifier)
+        detachFailedStream(matching: failedRegistration)
     }
 
     private func submit(
@@ -3661,7 +3696,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         )
         activeRecognitionRequest = ActiveRecognitionRequest(
             request: request,
-            watchdogKey: watchdogKey
+            watchdogKey: watchdogKey,
+            workerLease: workerLease,
+            mailboxItem: mailboxItem
         )
         recognitionRequestLock.unlock()
 
@@ -3679,12 +3716,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             return .supersededBeforePerform
         }
 
-        armRecognitionWatchdog(
-            for: request,
-            key: watchdogKey,
-            workerLease: workerLease,
-            mailboxItem: mailboxItem
-        )
+        armRecognitionWatchdog(key: watchdogKey)
 
         let handler = VNImageRequestHandler(
             cvPixelBuffer: pixelBuffer,
@@ -3782,9 +3814,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         failed = true
         let currentGeneration = generation
         let ruleIDs = specifications.map(\.ruleID)
-        let failedStreamIdentifier = stream.map(ObjectIdentifier.init)
+        let failedRegistration = stream == nil ? nil : registration.active
         preservePendingConfigurationForFreshStream()
-        if let stream, streamIdentifier == ObjectIdentifier(stream) { streamIdentifier = nil }
+        if let stream, streamIdentifier == ObjectIdentifier(stream) { registration.invalidate() }
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()
@@ -3805,7 +3837,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         ))
         scheduleStreamFailureRecovery(
             generation: currentGeneration,
-            failedStreamIdentifier: failedStreamIdentifier,
+            failedRegistration: failedRegistration,
             shouldRetry: !ruleIDs.isEmpty
         )
     }
@@ -3849,47 +3881,32 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         request?.cancel()
     }
 
-    private func armRecognitionWatchdog(
-        for request: VNRecognizeTextRequest,
-        key: TextFollowRecognitionWatchdogKey,
-        workerLease: TextFollowRecognitionWorkerLease,
-        mailboxItem: TextFollowLatestFrameMailbox<FrameInput>.Item
-    ) {
+    private func armRecognitionWatchdog(key: TextFollowRecognitionWatchdogKey) {
         let delay = DispatchTimeInterval.nanoseconds(Int(Self.recognitionTimeoutNanoseconds))
-        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak request] in
-            guard let self, let request else { return }
-            self.timeoutRecognitionIfActive(
-                request,
-                key: key,
-                workerLease: workerLease,
-                mailboxItem: mailboxItem
-            )
+        // A delayed closure survives for the entire deadline, even after a
+        // successful scan. Retain only the request key, never the captured frame.
+        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.timeoutRecognitionIfActive(key: key)
         }
     }
 
-    private func timeoutRecognitionIfActive(
-        _ request: VNRecognizeTextRequest,
-        key: TextFollowRecognitionWatchdogKey,
-        workerLease: TextFollowRecognitionWorkerLease,
-        mailboxItem: TextFollowLatestFrameMailbox<FrameInput>.Item
-    ) {
+    private func timeoutRecognitionIfActive(key: TextFollowRecognitionWatchdogKey) {
         recognitionRequestLock.lock()
-        let shouldRetire = activeRecognitionRequest?.request === request
-            && activeRecognitionRequest?.watchdogKey == key
-            && recognitionWatchdog.markTimedOut(key)
-        if shouldRetire {
-            _ = recognitionWatchdog.finish(key)
-            activeRecognitionRequest = nil
+        guard let active = activeRecognitionRequest, active.watchdogKey == key,
+              recognitionWatchdog.markTimedOut(key) else {
+            recognitionRequestLock.unlock()
+            return
         }
+        _ = recognitionWatchdog.finish(key)
+        activeRecognitionRequest = nil
         recognitionRequestLock.unlock()
-        guard shouldRetire else { return }
 
         // Never hold the request lock while entering the global pool or publication gate. The
         // physical worker remains accounted for until `perform` really returns, while its logical
         // mailbox turn completes now so the reserve worker can process a newer frame/window.
-        _ = Self.recognitionWorkerPool.markTimedOut(workerLease)
-        request.cancel()
-        completeRecognitionTurn(mailboxItem, outcome: .failed)
+        _ = Self.recognitionWorkerPool.markTimedOut(active.workerLease)
+        active.request.cancel()
+        completeRecognitionTurn(active.mailboxItem, outcome: .failed)
     }
 
     private func finishActiveRecognition(
@@ -3910,8 +3927,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         key: TextFollowStreamStartupWatchdogKey
     ) {
         let delay = DispatchTimeInterval.nanoseconds(Int(Self.firstUsableFrameTimeoutNanoseconds))
-        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak stream] in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return }
+        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.publishFailure(
                 for: stream,
                 expectedStartupWatchdogKey: key
@@ -3967,8 +3985,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         let delay = DispatchTimeInterval.nanoseconds(
             Int(Self.transientInterruptionGraceNanoseconds)
         )
-        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak stream] in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return }
+        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.publishFailure(
                 for: stream,
                 expectedInterruptionWatchdogKey: key
@@ -3982,8 +4001,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         afterNanoseconds: UInt64 = TextFollowCaptureSession.streamHeartbeatTimeoutNanoseconds
     ) {
         let delay = DispatchTimeInterval.nanoseconds(Int(afterNanoseconds))
-        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self, weak stream] in
-            guard let self, let stream else { return }
+        guard let token = activeRegistration(for: stream) else { return }
+        Self.watchdogQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let stream = self.activeStream(for: token) else { return }
             self.evaluateStreamHeartbeat(for: stream, key: key)
         }
     }
@@ -4022,9 +4042,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             failed = true
             let currentGeneration = generation
             let ruleIDs = specifications.map(\.ruleID)
-            let failedStreamIdentifier = streamIdentifier
+            let failedRegistration = registration.active
             preservePendingConfigurationForFreshStream()
-            streamIdentifier = nil
+            registration.invalidate()
             streamStartupWatchdog.cancel()
             streamInterruptionWatchdog.cancel()
             captureConfigurationWatchdog.cancel()
@@ -4045,7 +4065,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             ))
             scheduleStreamFailureRecovery(
                 generation: currentGeneration,
-                failedStreamIdentifier: failedStreamIdentifier,
+                failedRegistration: failedRegistration,
                 shouldRetry: !ruleIDs.isEmpty
             )
         }
@@ -4184,9 +4204,9 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
             return
         }
         failed = true
-        let failedStreamIdentifier = streamIdentifier
+        let failedRegistration = registration.active
         preservePendingConfigurationForFreshStream()
-        streamIdentifier = nil
+        registration.invalidate()
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()
@@ -4197,26 +4217,25 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         awaitedOutputPixelSize = nil
         stateLock.unlock()
         frameAssessmentPublicationLock.unlock()
-        detachFailedStream(matching: failedStreamIdentifier)
+        detachFailedStream(matching: failedRegistration)
     }
 
     private func scheduleStreamFailureRecovery(
         generation: UInt64,
-        failedStreamIdentifier: ObjectIdentifier?,
+        failedRegistration: CaptureStreamRegistration.Token?,
         shouldRetry: Bool
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.detachFailedStream(matching: failedStreamIdentifier)
+            self.detachFailedStream(matching: failedRegistration)
             if shouldRetry { self.scheduleRecovery(.streamFailure, generation: generation) }
         }
     }
 
     @MainActor
-    private func detachFailedStream(matching failedStreamIdentifier: ObjectIdentifier?) {
-        guard let failedStreamIdentifier,
-              let stream,
-              ObjectIdentifier(stream) == failedStreamIdentifier else { return }
+    private func detachFailedStream(matching failedRegistration: CaptureStreamRegistration.Token?) {
+        guard let failedRegistration,
+              stateLock.withLock({ registration.attached === failedRegistration }) else { return }
         stopStream()
     }
 
@@ -4261,7 +4280,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         }
         failed = false
         preservePendingConfigurationForFreshStream()
-        streamIdentifier = nil
+        registration.invalidate()
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
         streamInterruptionWatchdog.cancel()

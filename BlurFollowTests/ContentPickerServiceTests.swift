@@ -195,6 +195,47 @@ final class ContentPickerServiceTests: XCTestCase {
         XCTAssertNil(replacementResult)
     }
 
+    func testUnownedCallbacksCannotCancelOrDenyANewRequest() async throws {
+        var denied = false
+        var completed = 0
+        let picker = ContentPickerService(
+            presentPicker: {}, requiresLegacyScreenCaptureAccess: { false },
+            onAccessDenied: { denied = true }
+        )
+        picker.contentSharingPickerStartDidFailWithError(NSError(
+            domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue
+        ))
+        picker.contentSharingPicker(SCContentSharingPicker.shared, didCancelFor: nil)
+        let token = try XCTUnwrap(picker.pickWindow { _ in completed += 1 })
+        await Task { @MainActor in }.value
+        XCTAssertFalse(denied)
+        XCTAssertEqual(completed, 0)
+        XCTAssertTrue(picker.isPicking)
+        XCTAssertNil(picker.lastError)
+        XCTAssertTrue(picker.cancelRequest(token))
+    }
+
+    func testQueuedCancellationBelongsToTheOriginalPickerRequest() async throws {
+        let picker = makePicker()
+        let owner = ContentPickerRequestToken()
+        var secondToken: ContentPickerRequestToken?
+        var firstCalls = 0
+        var secondCalls = 0
+        XCTAssertNotNil(picker.pickWindow(requestToken: owner) { _ in
+            firstCalls += 1
+            secondToken = picker.pickWindow(requestToken: owner) { _ in secondCalls += 1 }
+        })
+        // Both callbacks arrived before the first completion opened the second picker.
+        picker.contentSharingPicker(SCContentSharingPicker.shared, didCancelFor: nil)
+        picker.contentSharingPicker(SCContentSharingPicker.shared, didCancelFor: nil)
+        await Task { @MainActor in }.value
+        XCTAssertEqual(firstCalls, 1)
+        XCTAssertEqual(secondCalls, 0)
+        XCTAssertTrue(picker.isPicking)
+        XCTAssertTrue(picker.cancelRequest(try XCTUnwrap(secondToken)))
+        XCTAssertEqual(secondCalls, 1)
+    }
+
     private func makePicker(present: @escaping () -> Void = {}) -> ContentPickerService {
         ContentPickerService(
             presentPicker: present,

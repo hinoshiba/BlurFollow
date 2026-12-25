@@ -4,6 +4,41 @@ import XCTest
 
 @MainActor
 final class SharePreviewSessionTests: XCTestCase {
+    func testRetiredStreamTokensCannotActOnNewRegistrationEvenWithSameIdentity() throws {
+        var registration = CaptureStreamRegistration()
+        let source = NSObject()
+        let other = NSObject()
+        let objectID = ObjectIdentifier(source)
+        XCTAssertNil(registration.token(for: objectID))
+        let first = registration.attach(source)
+        XCTAssertTrue(registration.token(for: objectID) === first)
+        XCTAssertNil(registration.token(for: ObjectIdentifier(other)))
+
+        registration.invalidate()
+        XCTAssertNil(registration.token(for: objectID))
+        // The main actor can still detach this particular failed stream.
+        XCTAssertTrue(registration.attached === first)
+        let replacement = registration.attach(source)
+        XCTAssertFalse(registration.attached === first)
+        XCTAssertFalse(registration.active === first)
+        XCTAssertTrue(registration.token(for: objectID) === replacement)
+        registration.detach()
+        XCTAssertNil(registration.active)
+        XCTAssertNil(registration.attached)
+    }
+
+    func testDelayedCaptureTokenDoesNotRetainSource() {
+        var registration = CaptureStreamRegistration()
+        weak var released: NSObject?
+        let token: CaptureStreamRegistration.Token = autoreleasepool {
+            let source = NSObject()
+            released = source
+            return registration.attach(source)
+        }
+        registration.detach()
+        withExtendedLifetime(token) { XCTAssertNil(released) }
+    }
+
     func testFramePresenterUpdatesAttachedLayerAndClearsIt() throws {
         let presenter = SharePreviewFramePresenter()
         let surface = SharePreviewPixelView(frame: CGRect(x: 0, y: 0, width: 32, height: 32))
