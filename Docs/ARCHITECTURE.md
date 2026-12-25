@@ -529,6 +529,11 @@ See [PRIVACY.md](../PRIVACY.md) for the user-facing data statement.
 
 - UI, store, overlay coordinator, window tracker, and Share Preview session are main-actor isolated.
 - Window metadata polling follows the overlay refresh at about 60 Hz. In steady state, the required window IDs are batched into one WindowServer description request per refresh; uncertain identity can additionally trigger the existing all-window reconnect lookup.
+  A refresh indexes that snapshot once for requested IDs and, only on reconnect,
+  groups candidates by the requested titles. Both indexes expire with the refresh.
+  Duplicate IDs remain ambiguous across titles. An anchor without a saved title
+  still considers all windows. Fractional, Boolean and out-of-range identity
+  values cannot establish a window match.
 - ScreenCaptureKit sample handling uses dedicated serial queues. Text Follow
   observes source damage at up to 15 Hz, compares every reported/unclassified
   change, immediate post-change settling frames, and a one-second recovery audit
