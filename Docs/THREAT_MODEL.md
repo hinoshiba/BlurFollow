@@ -214,8 +214,14 @@ late work repopulating either.
 `MaskStore` atomically writes configuration JSON to Application Support (inside
 the container for a sandboxed build). It stages new files with owner-only
 access and copies only the bytes that passed validation into the recovery
-snapshot. Missing or damaged primary data can be recovered from a valid
-`Masks.json.backup`. Recovery blocks `Preview active` pending user review.
+snapshot. On opening older files, it attempts to remove group and other
+POSIX permissions from owner-readable, singly linked files owned by the
+current user. It also checks the backup when the primary is valid. This
+metadata change preserves the saved bytes and never grants write access.
+Read-only volumes can prevent the upgrade. This check does not manage ACLs,
+hard-linked copies, or external exports. Missing or damaged primary data can
+be recovered from a valid `Masks.json.backup`. Recovery blocks
+`Preview active` pending user review.
 An unrecoverable snapshot starts with masking paused. An I/O failure on
 startup also blocks persistence until the app can be reopened with access.
 

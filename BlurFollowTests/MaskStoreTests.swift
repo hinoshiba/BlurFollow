@@ -877,6 +877,109 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertTrue(paused.textFollowSafetyCoverEnabled)
     }
 
+    func testLegacyFilesBecomePrivateWithoutReencodingOrRotatingEitherCopy() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let store = MaskStore(storageURL: url)
+        let rule = try XCTUnwrap(store.addTextRule(makeTextRule(index: 1), hasUnlimitedAccess: true))
+        let mask = try XCTUnwrap(store.add(makeDisplayRegion(index: 2), hasUnlimitedAccess: true))
+        let primaryBytes = try Data(contentsOf: url) + Data("\n".utf8)
+        try primaryBytes.write(to: url)
+        let backupBytes = try Data(contentsOf: backup)
+        XCTAssertNotEqual(primaryBytes, backupBytes)
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        try files.setAttributes([.posixPermissions: 0o444], ofItemAtPath: backup.path)
+        let reopened = MaskStore(storageURL: url)
+        XCTAssertTrue(reopened.canPersist)
+        XCTAssertNil(reopened.recoveryIssue)
+        XCTAssertEqual(reopened.regions.map(\.id), [mask.id])
+        XCTAssertEqual(reopened.textRules.map(\.id), [rule.id])
+        XCTAssertEqual(try Data(contentsOf: url), primaryBytes)
+        XCTAssertEqual(try Data(contentsOf: backup), backupBytes)
+        XCTAssertEqual(try permissions(url), 0o600)
+        XCTAssertEqual(try permissions(backup), 0o400)
+    }
+
+    func testRecoveryRestrictsBothFilesButDoesNotRepairTheDamagedOriginal() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let store = MaskStore(storageURL: url)
+        let mask = try XCTUnwrap(store.add(makeWindowRegion(index: 1), hasUnlimitedAccess: true))
+        store.coverLastPositionEnabled.toggle()
+        let saved = try Data(contentsOf: backup)
+        for damaged in [Data(), Data("damaged".utf8)] {
+            try damaged.write(to: url)
+            for file in [url, backup] {
+                try files.setAttributes([.posixPermissions: 0o640], ofItemAtPath: file.path)
+            }
+            let reopened = MaskStore(storageURL: url)
+            XCTAssertEqual(reopened.regions.map(\.id), [mask.id])
+            XCTAssertNotNil(reopened.recoveryIssue)
+            XCTAssertEqual(try Data(contentsOf: url), damaged)
+            XCTAssertEqual(try Data(contentsOf: backup), saved)
+            XCTAssertEqual(try permissions(url), 0o600)
+            XCTAssertEqual(try permissions(backup), 0o600)
+        }
+    }
+
+    func testMigrationLeavesUnrelatedLinksAndStricterModesAlone() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let other = directory.appendingPathComponent("Other.json")
+        let store = MaskStore(storageURL: url)
+        let mask = try XCTUnwrap(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let bytes = try Data(contentsOf: url)
+        try bytes.write(to: other)
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: other.path)
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+        try files.createSymbolicLink(at: backup, withDestinationURL: other)
+        let reopened = MaskStore(storageURL: url)
+        XCTAssertEqual(reopened.regions.map(\.id), [mask.id])
+        XCTAssertNil(reopened.recoveryIssue)
+        reopened.update(mask)
+        XCTAssertEqual(try permissions(url), 0o400)
+        XCTAssertEqual(try permissions(other), 0o644)
+        try files.removeItem(at: backup)
+        try files.linkItem(at: other, to: backup)
+        XCTAssertEqual(MaskStore(storageURL: url).regions.map(\.id), [mask.id])
+        XCTAssertEqual(try permissions(other), 0o644)
+        try files.removeItem(at: url)
+        try files.createSymbolicLink(at: url, withDestinationURL: other)
+        let inaccessible = MaskStore(storageURL: url)
+        XCTAssertFalse(inaccessible.canPersist)
+        XCTAssertNotNil(inaccessible.recoveryIssue)
+        inaccessible.masksEnabled.toggle()
+        XCTAssertEqual(try permissions(other), 0o644)
+        XCTAssertEqual(try Data(contentsOf: other), bytes)
+    }
+
+    func testEmptyPrimaryAloneStillRequiresReview() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("Masks.json")
+        try Data().write(to: url)
+        let store = MaskStore(storageURL: url)
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertFalse(store.masksEnabled)
+        XCTAssertEqual(try Data(contentsOf: url), Data())
+    }
+
+    private func permissions(_ file: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        return try XCTUnwrap(attributes[.posixPermissions] as? NSNumber).intValue
+    }
+
     func testUnchangedOrInvalidSaveCannotReplaceAValidRecoveryPoint() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
