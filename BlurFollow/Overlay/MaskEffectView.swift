@@ -9,8 +9,19 @@ final class MaskEffectView: NSView {
     private let visualEffect = NSVisualEffectView()
     private let frostTintView = NSView()
     private let outlineView = NSView()
-    private var granularityBlurFilter: CIFilter?
-    private var mosaicFilter: CIFilter?
+    private let reduceTransparency: @MainActor () -> Bool
+    private let makeFilter: @MainActor (String) -> CIFilter?
+    private lazy var granularityBlurFilter: CIFilter? = {
+        let filter = makeFilter("CIGaussianBlur")
+        filter?.name = Self.granularityBlurFilterName
+        return filter
+    }()
+    private lazy var mosaicFilter: CIFilter? = {
+        let filter = makeFilter("CIPixellate")
+        filter?.name = Self.mosaicFilterName
+        return filter
+    }()
+    private var renderedStyle: MaskStyle = .redact
     private var region: MaskRegion
     private var forceRedact = false
     private var dragStartMouseLocation: CGPoint?
@@ -25,8 +36,14 @@ final class MaskEffectView: NSView {
     private(set) var usesBackdropMosaicFilter = false
     var onDragEnded: ((CGRect) -> Void)?
 
-    init(region: MaskRegion) {
+    init(
+        region: MaskRegion,
+        reduceTransparency: @escaping @MainActor () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency },
+        makeFilter: @escaping @MainActor (String) -> CIFilter? = { CIFilter(name: $0) }
+    ) {
         self.region = region
+        self.reduceTransparency = reduceTransparency
+        self.makeFilter = makeFilter
         super.init(frame: .zero)
         wantsLayer = true
         visualEffect.blendingMode = .behindWindow
@@ -36,18 +53,6 @@ final class MaskEffectView: NSView {
         visualEffect.wantsLayer = true
         visualEffect.layerUsesCoreImageFilters = true
         visualEffect.layer?.masksToBounds = true
-        if let blurFilter = CIFilter(name: "CIGaussianBlur") {
-            blurFilter.name = Self.granularityBlurFilterName
-            blurFilter.setValue(0, forKey: kCIInputRadiusKey)
-            granularityBlurFilter = blurFilter
-            // Granularity controls the sampled backdrop, not the already-rendered material.
-            visualEffect.backgroundFilters = [blurFilter]
-        }
-        if let mosaicFilter = CIFilter(name: "CIPixellate") {
-            mosaicFilter.name = Self.mosaicFilterName
-            mosaicFilter.setValue(8, forKey: kCIInputScaleKey)
-            self.mosaicFilter = mosaicFilter
-        }
         addSubview(visualEffect)
 
         frostTintView.wantsLayer = true
@@ -89,7 +94,7 @@ final class MaskEffectView: NSView {
             yRadius: effectiveCornerRadius
         )
 
-        switch effectiveStyle {
+        switch renderedStyle {
         case .frost:
             // Frost is rendered by the visual-effect and tint subviews. Keeping the tint above
             // the material prevents the material from hiding the visible Strength difference.
@@ -104,7 +109,7 @@ final class MaskEffectView: NSView {
             let tint = region.tint.components
             let columns = Int(ceil(bounds.width / cell))
             let rows = Int(ceil(bounds.height / cell))
-            let hasBackdropPixelation = mosaicFilter != nil
+            let hasBackdropPixelation = usesBackdropMosaicFilter
             for row in 0..<rows {
                 for column in 0..<columns {
                     let alternate = (row + column) % 2 == 0
@@ -135,7 +140,6 @@ final class MaskEffectView: NSView {
 
     @discardableResult
     func update(region: MaskRegion, forceRedact: Bool = false) -> Bool {
-        let previousEffectiveStyle = effectiveStyle
         let appearanceChanged = self.region.style != region.style
             || self.region.strength != region.strength
             || self.region.granularity != region.granularity
@@ -146,8 +150,11 @@ final class MaskEffectView: NSView {
             || renderedSize != bounds.size
         self.region = region
         self.forceRedact = forceRedact
-        let effectiveStyleChanged = previousEffectiveStyle != effectiveStyle
-        guard appearanceChanged || effectiveStyleChanged else { return false }
+        // Compare against what was actually installed. The current accessibility
+        // preference has already changed by the time a refresh reaches this view.
+        let style = effectiveStyle
+        guard appearanceChanged || renderedStyle != style else { return false }
+        renderedStyle = style
 
         let parameters = MaskVisualParameters.resolve(
             strength: region.strength,
@@ -155,10 +162,13 @@ final class MaskEffectView: NSView {
             maskSize: bounds.size
         )
         renderedSize = bounds.size
-        let isFrost = effectiveStyle == .frost
-        let isMosaic = effectiveStyle == .mosaic
-        visualEffect.isHidden = !isFrost && !isMosaic
-        frostTintView.isHidden = !isFrost && !isMosaic
+        let isFrost = style == .frost
+        let isMosaic = style == .mosaic
+        // A missing pixelation filter uses the opaque grid drawn by the parent.
+        // Keep the unfiltered behind-window material and tint off that grid.
+        let usesBackdrop = isFrost || (isMosaic && mosaicFilter != nil)
+        visualEffect.isHidden = !usesBackdrop
+        frostTintView.isHidden = !usesBackdrop
         // Mosaic must transform the complete backdrop rather than reveal a readable original
         // through a partially transparent decorative grid. Strength still controls its colour
         // treatment, while Granularity controls the sampled pixel-cell size.
@@ -329,7 +339,8 @@ final class MaskEffectView: NSView {
     private var effectiveStyle: MaskStyle {
         // Reduce Transparency removes the material effect. Use the opaque style so the visible
         // result still matches the selected mask area instead of becoming a faint tint.
-        if forceRedact || (region.style == .frost && NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency) {
+        if forceRedact { return .redact }
+        if region.style == .frost && (reduceTransparency() || granularityBlurFilter == nil) {
             return .redact
         }
         return region.style
