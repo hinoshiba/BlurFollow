@@ -5,6 +5,45 @@ import CoreMedia
 import CoreVideo
 import QuartzCore
 import ScreenCaptureKit
+import os
+
+/// A callback may arrive after invalidation or a replacement at the same address.
+/// A token identifies one registration without retaining screen contents. The
+/// owner serializes changes using the same lock as its other capture state.
+struct CaptureStreamRegistration: Sendable {
+    final class Token: Sendable {
+        let objectID: ObjectIdentifier
+
+        fileprivate init(_ stream: AnyObject) {
+            objectID = ObjectIdentifier(stream)
+        }
+    }
+
+    // Retain the identity after failure until the main actor detaches the output.
+    private(set) var attached: Token?
+    private(set) var active: Token?
+
+    @discardableResult
+    mutating func attach(_ stream: AnyObject) -> Token {
+        let token = Token(stream)
+        attached = token
+        active = token
+        return token
+    }
+
+    mutating func invalidate() {
+        active = nil
+    }
+
+    mutating func detach() {
+        invalidate()
+        attached = nil
+    }
+
+    func token(for objectID: ObjectIdentifier) -> Token? {
+        active?.objectID == objectID ? active : nil
+    }
+}
 
 /// A layer-backed pixel surface for Share Preview. Replacing `CALayer.contents` avoids routing the
 /// 30 fps stream through SwiftUI observation and view diffing.
@@ -85,7 +124,14 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
     private let textFollow: TextFollowCoordinator
     private let onAccessDenied: @MainActor () -> Void
     private let processor = SharePreviewFrameProcessor()
-    private var stream: SCStream?
+    private nonisolated let registration = OSAllocatedUnfairLock(initialState: CaptureStreamRegistration())
+    private var stream: SCStream? {
+        didSet {
+            var binding = CaptureStreamRegistration()
+            if let stream { binding.attach(stream) }
+            registration.withLock { [binding] in $0 = binding }
+        }
+    }
     private var cancellables: Set<AnyCancellable> = []
     private var freshnessTimer: Timer?
     private var lastFrameDate = Date.distantPast
@@ -336,8 +382,10 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
     }
 
     nonisolated func stream(_ stoppedStream: SCStream, didStopWithError error: Error) {
+        let objectID = ObjectIdentifier(stoppedStream)
+        guard let token = registration.withLock({ $0.token(for: objectID) }) else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.stream === stoppedStream else { return }
+            guard let self, self.registration.withLock({ $0.active === token }) else { return }
             if ScreenCapturePermission.isUserDeclinedError(error) {
                 self.onAccessDenied()
             }
