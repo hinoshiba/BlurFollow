@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Combine
 import XCTest
@@ -5,6 +6,13 @@ import XCTest
 
 @MainActor
 final class MaskStoreTests: XCTestCase {
+#if DEBUG && !SWIFT_PACKAGE
+    func testUnitTestHostDoesNotStartTheApplication() {
+        XCTAssertEqual(NSApplication.shared.activationPolicy(), .prohibited)
+        XCTAssertFalse(NSApplication.shared.windows.contains { $0.isVisible })
+    }
+#endif
+
     func testOverlayPollingFollowsEnabledMasksAndDoesNotRestartAfterStop() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
