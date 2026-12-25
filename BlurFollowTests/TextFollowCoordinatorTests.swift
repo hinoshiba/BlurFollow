@@ -1,3 +1,4 @@
+import CoreVideo
 import XCTest
 @testable import BlurFollow
 
@@ -619,11 +620,54 @@ final class TextFollowCoordinatorTests: XCTestCase {
         XCTAssertGreaterThan(rect.height, 0)
     }
 
+    func testPixelFingerprintRejectsUnsafeBoundsAndClipsValidContent() throws {
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(
+            nil, 16, 8, kCVPixelFormatType_32BGRA, nil, &buffer
+        ), kCVReturnSuccess)
+        let frame = try XCTUnwrap(buffer)
+        guard CVPixelBufferLockBaseAddress(frame, []) == kCVReturnSuccess else {
+            return XCTFail("Cannot populate test frame")
+        }
+        do {
+            defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+            let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(frame))
+            memset(pixels, 0x7F, CVPixelBufferGetBytesPerRow(frame) * CVPixelBufferGetHeight(frame))
+        }
+        func fingerprint(_ rect: CGRect) -> TextFollowPixelFingerprint? {
+            TextFollowPixelFingerprint.make(from: frame, contentPixelRect: rect)
+        }
+
+        let huge = CGFloat.greatestFiniteMagnitude
+        for invalid in [
+            .zero, .null, .infinite,
+            CGRect(x: 8, y: 0, width: -8, height: 4),
+            CGRect(x: 0, y: 4, width: 4, height: -4),
+            CGRect(x: 1, y: CGFloat.nan, width: 1, height: 1),
+            CGRect(x: 0, y: 0, width: huge, height: 4),
+            CGRect(x: -huge, y: 0, width: huge, height: 4),
+            CGRect(x: 0, y: 0, width: 4, height: CGFloat(Int.max)),
+            CGRect(x: 16, y: 0, width: 5, height: 8)
+        ] {
+            XCTAssertNil(fingerprint(invalid))
+        }
+
+        let full = try XCTUnwrap(fingerprint(CGRect(x: 0, y: 0, width: 16, height: 8)))
+        XCTAssertEqual(full.width, 16)
+        XCTAssertEqual(full.height, 8)
+        XCTAssertEqual(fingerprint(CGRect(x: -0.2, y: -0.2, width: 17, height: 9)), full)
+        let crop = try XCTUnwrap(fingerprint(CGRect(x: 2.75, y: 1.25, width: 3.5, height: 2)))
+        XCTAssertEqual(crop.width, 5)
+        XCTAssertEqual(crop.height, 3)
+        XCTAssertEqual(fingerprint(CGRect(x: 2, y: 1, width: 5, height: 3)), crop)
+    }
+
     func testDirtyFramePolicyValidatesTheEntireReportEvenAfterAnIntersection() {
         let content = CGRect(x: 100, y: 50, width: 1_000, height: 800)
         let hit = CGRect(x: 150, y: 100, width: 3, height: 1)
         let unclassified = TextFollowDirtyFramePolicy.Assessment(hasAnyChange: true, isUnclassified: true)
         for invalid in [
+            .infinite,
             CGRect(x: CGFloat.nan, y: 30, width: 2, height: 2),
             CGRect(x: 10, y: 45, width: -2, height: 2),
             CGRect(x: 10, y: 45, width: 2, height: -2),
