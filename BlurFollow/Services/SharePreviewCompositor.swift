@@ -1,16 +1,77 @@
 import CoreImage
+import os
 
 enum SharePreviewCompositor {
-    /// One immutable ordering per mask revision. Frame-dependent geometry
-    /// must still be checked against the current capture surface.
-    struct PreparedMasks {
-        fileprivate let ordered: [MaskRegion]
-        var isEmpty: Bool { ordered.isEmpty }
+    /// Effects have a stable order per revision. Only opaque redactions
+    /// can be prepared independently of a captured image.
+    struct PreparedMasks: Sendable {
+        fileprivate let effects: [MaskRegion]
+        fileprivate let redactions: Redactions?
+        var isEmpty: Bool { effects.isEmpty && redactions == nil }
 
         init(_ regions: [MaskRegion]) {
-            ordered = regions.filter(\.isEnabled).sorted {
+            let rects = regions.compactMap { $0.isEnabled && $0.style == .redact ? $0.normalizedRect : nil }
+            redactions = rects.isEmpty ? nil : Redactions(rects: rects)
+            effects = regions.filter { $0.isEnabled && $0.style != .redact }.sorted {
                 maskStrengthRank($0.style) < maskStrengthRank($1.style)
             }
+        }
+    }
+
+    /// One constant-color layer per revision and exact geometry. Never
+    /// cache a source image, a sampled effect, or the composited result.
+    fileprivate final class Redactions: Sendable {
+        private let rects: [UnitRect]
+
+        private struct Layer {
+            let extent: CGRect
+            let container: CGRect
+            let image: CIImage
+            let coversFrame: Bool
+
+            func over(_ input: CIImage) -> CIImage {
+                coversFrame ? image : image.composited(over: input)
+            }
+        }
+
+        private let latest = OSAllocatedUnfairLock(initialState: Layer?.none)
+
+        init(rects: [UnitRect]) {
+            self.rects = rects
+        }
+
+        func applying(to input: CIImage, extent: CGRect, container: CGRect, requireAll: Bool) -> CIImage? {
+            if let hit = latest.withLock({ $0 }),
+               hit.extent == extent, hit.container == container {
+                return hit.over(input)
+            }
+
+            let solid = SharePreviewCompositor.coverColor.cropped(to: extent)
+            var composite: CIImage?
+            var complete = true
+            var coversFrame = false
+            for rect in rects {
+                let selected = rect.rect(in: container).intersection(container)
+                guard selected.width > 1, selected.height > 1 else {
+                    if requireAll { return nil }
+                    complete = false
+                    continue
+                }
+                // Even after a full cover, validate all remaining selections.
+                if coversFrame { continue }
+                let coverage = selected.integral.intersection(extent)
+                if coverage == extent {
+                    composite = solid
+                    coversFrame = true
+                } else {
+                    let next = solid.cropped(to: coverage)
+                    composite = composite.map { next.composited(over: $0) } ?? next
+                }
+            }
+            guard let composite else { return input }
+            let layer = Layer(extent: extent, container: container, image: composite, coversFrame: coversFrame)
+            if complete { latest.withLock { $0 = layer } }
+            return layer.over(input)
         }
     }
 
@@ -56,14 +117,13 @@ enum SharePreviewCompositor {
         let container = contentRect.intersection(extent)
         guard container.width > 1, container.height > 1 else { return nil }
         var result = source
-        for region in masks.ordered {
+        for region in masks.effects {
             let maskRect = region.normalizedRect.rect(in: container).intersection(container)
             guard maskRect.width > 1, maskRect.height > 1 else {
                 if requireAll { return nil }
                 continue
             }
-            // Each effect consumes the accumulated result. Otherwise a later frost/mosaic mask
-            // could reconstruct source pixels underneath an earlier redact mask where they overlap.
+            // Each effect consumes the previous result. Opaque covers go last.
             let maskedImage = effectImage(
                 for: region,
                 source: result,
@@ -71,16 +131,6 @@ enum SharePreviewCompositor {
                 extent: extent,
                 appearanceScale: appearanceScale
             )
-            if region.style == .redact {
-                // Redact is opaque even on fractional selections. Cover every
-                // touched pixel instead of blending through a soft mask edge.
-                // Keep the subpixel rejection above and validate later regions.
-                let coverage = maskRect.integral.intersection(extent)
-                result = coverage == extent
-                    ? maskedImage
-                    : maskedImage.cropped(to: coverage).composited(over: result)
-                continue
-            }
             let mask = roundedMask(
                 rect: maskRect,
                 cornerRadius: CGFloat(region.cornerRadius) * appearanceScale,
@@ -103,12 +153,21 @@ enum SharePreviewCompositor {
                 )
             }
         }
+        if let redactions = masks.redactions {
+            guard let covered = redactions.applying(
+                to: result, extent: extent, container: container, requireAll: requireAll
+            ) else { return nil }
+            result = covered
+        }
         return result.cropped(to: extent)
     }
 
-    static func blocked(_ source: CIImage) -> CIImage {
+    private static var coverColor: CIImage {
         CIImage(color: CIColor(red: 0.035, green: 0.04, blue: 0.07, alpha: 1))
-            .cropped(to: source.extent)
+    }
+
+    static func blocked(_ source: CIImage) -> CIImage {
+        coverColor.cropped(to: source.extent)
     }
 
     private static func maskStrengthRank(_ style: MaskStyle) -> Int {

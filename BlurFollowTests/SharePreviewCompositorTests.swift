@@ -18,6 +18,56 @@ final class SharePreviewCompositorTests: XCTestCase {
         XCTAssertNotNil(SharePreviewCompositor.applyingValidated(masks: masks, to: source, contentRect: extent))
     }
 
+    func testOpaqueLayerTracksNewFramesContentOffsetsAndMaskRevisions() throws {
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let extent = CGRect(x: 0, y: 0, width: 128, height: 32)
+        func region(_ x: Double) -> MaskRegion {
+            MaskRegion(name: "cover", mode: .window,
+                       normalizedRect: UnitRect(x: x, y: 0, width: 0.25, height: 1), style: .redact)
+        }
+        let masks = SharePreviewCompositor.PreparedMasks([region(0), region(0.75)])
+        let changed = SharePreviewCompositor.PreparedMasks([region(0.375)])
+        for offset in [0, 64, 0] {
+            let content = CGRect(x: offset, y: 0, width: 64, height: 32)
+            for background in [CIColor.white, .clear] {
+                let source = CIImage(color: background).cropped(to: extent)
+                for (config, spans) in [(masks, [0..<16, 48..<64]), (changed, [24..<40])] {
+                    let visible = try XCTUnwrap(SharePreviewCompositor.applyingValidated(
+                        masks: config, to: source, contentRect: content
+                    ))
+                    var row = [UInt8](repeating: 0, count: 128 * 4)
+                    context.render(visible, toBitmap: &row, rowBytes: row.count,
+                                   bounds: CGRect(x: 0, y: 16, width: 128, height: 1),
+                                   format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                    for column in 0..<128 {
+                        let covered = spans.contains { $0.contains(column - offset) }
+                        if covered {
+                            XCTAssertLessThan(row[column * 4], 32)
+                            XCTAssertEqual(row[column * 4 + 3], 255)
+                        } else {
+                            XCTAssertEqual(row[column * 4], background.alpha == 0 ? 0 : 255)
+                            XCTAssertEqual(row[column * 4 + 3], background.alpha == 0 ? 0 : 255)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testFullRedactionStillRejectsInvalidLaterCoverageAfterResize() {
+        let masks = SharePreviewCompositor.PreparedMasks([
+            MaskRegion(name: "all", mode: .window, normalizedRect: .full, style: .redact),
+            MaskRegion(name: "small", mode: .window,
+                       normalizedRect: UnitRect(x: 0.5, y: 0.1, width: 0.02, height: 1), style: .redact)
+        ])
+        for width in [120, 48, 120, 48] {
+            let extent = CGRect(x: 11, y: -17, width: width, height: 40)
+            let source = CIImage(color: .white).cropped(to: extent)
+            let image = SharePreviewCompositor.applyingValidated(masks: masks, to: source, contentRect: extent)
+            XCTAssertEqual(image != nil, width == 120)
+        }
+    }
+
     func testRedactChangesOnlySelectedArea() throws {
         let extent = CGRect(x: 0, y: 0, width: 100, height: 100)
         let source = CIImage(color: CIColor(red: 1, green: 0, blue: 0, alpha: 1)).cropped(to: extent)
