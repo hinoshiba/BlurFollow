@@ -41,6 +41,19 @@ enum TextFollowWindowRecoveryPolicy {
     }
 }
 
+/// Desktop placement follows picker connections, independently of OCR readiness.
+/// A minimized, uncertain or failed source still needs polling for recovery and
+/// safety covers. A saved rule alone cannot authorize any window.
+struct TextFollowPanelSources {
+    let rules: [TextFollowRule]
+    let anchors: [UUID: WindowAnchor]
+
+    init(rules: [TextFollowRule], isConnected: (UUID) -> Bool) {
+        self.rules = rules.filter { $0.isEnabled && isConnected($0.id) }
+        anchors = Dictionary(uniqueKeysWithValues: self.rules.map { ($0.id, $0.windowAnchor) })
+    }
+}
+
 enum TextFollowDesktopPlacementPolicy {
     static func usesFullSafetyCover(
         state: TextFollowRuntimeState,
@@ -460,7 +473,9 @@ final class TextFollowCoordinator: ObservableObject {
     /// still never overwrite a newer completed OCR result.
     private var acceptedCompletions: [UUID: TextFollowCompletionCursor] = [:]
     private var completedFrameTimes: [UUID: UInt64] = [:]
+    private var panelSources = TextFollowPanelSources(rules: []) { _ in false }
     private var timer: Timer?
+    var isPolling: Bool { timer?.isValid == true }
     private var isStarted = false
     private var currentRules: [TextFollowRule]
     private var currentMasksEnabled: Bool
@@ -502,21 +517,29 @@ final class TextFollowCoordinator: ObservableObject {
     func start() {
         guard !isStarted else { return }
         isStarted = true
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshPanels() }
-        }
-        timer.tolerance = 1.0 / 240.0
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
         synchronize(rules: store.textRules, masksEnabled: store.masksEnabled)
     }
 
     func stop() {
         guard isStarted else { return }
         isStarted = false
-        timer?.invalidate()
-        timer = nil
         synchronize(rules: store.textRules, masksEnabled: store.masksEnabled)
+    }
+
+    private func updatePanelTimer() {
+        guard !panelSources.rules.isEmpty else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard !isPolling else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.refreshPanels() }
+        }
+        timer.tolerance = 1.0 / 240.0
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     /// Connects one saved rule to the exact picker-authorized window for this process lifetime.
@@ -707,7 +730,12 @@ final class TextFollowCoordinator: ObservableObject {
             )
         }
 
-        if !masksEnabled || !isStarted { hideAllPanels() }
+        // Use these emitted values: the store still holds the previous values
+        // during willSet. Connection changes also synchronize before returning.
+        panelSources = TextFollowPanelSources(rules: masksEnabled && isStarted ? rules : []) {
+            connections[$0] != nil
+        }
+        updatePanelTimer()
         refreshPanels()
     }
 
@@ -862,18 +890,16 @@ final class TextFollowCoordinator: ObservableObject {
     }
 
     private func refreshPanels() {
-        guard isStarted, store.masksEnabled else {
+        guard !panelSources.rules.isEmpty else {
             hideAllPanels()
             return
         }
 
-        let enabledRules = store.textRules.filter { $0.isEnabled && connections[$0.id] != nil }
-        let anchors = Dictionary(uniqueKeysWithValues: enabledRules.map { ($0.id, $0.windowAnchor) })
-        let resolutions = tracker.resolutions(for: anchors)
+        let resolutions = tracker.resolutions(for: panelSources.anchors)
         var desiredPanels: Set<UUID> = []
         var sessionsToRestart: Set<CaptureKey> = []
 
-        for rule in enabledRules {
+        for rule in panelSources.rules {
             guard let key = connections[rule.id] else { continue }
             let resolution = resolutions[rule.id] ?? .uncertain
             guard case .frame(let frame) = resolution else {
