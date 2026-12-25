@@ -27,9 +27,11 @@ final class MaskStore: ObservableObject {
 
     private let storageURL: URL
     private let backupURL: URL
-    private var canPersist = false
-    private var preserveExistingBackup = false
-    private var eraseBackupOnNextPersist = false
+    private(set) var canPersist = false
+    private enum BackupAction {
+        case rotate, preserve, replaceAfterDeletion, remove
+    }
+    private var backupAction = BackupAction.rotate
     private var isApplyingLiveCollectionUpdate = false
     private var isPerformingBatchMutation = false
     private var persistenceDeadline: ContinuousClock.Instant?
@@ -99,50 +101,33 @@ final class MaskStore: ObservableObject {
         self.storageURL = resolvedURL
         self.backupURL = resolvedURL.appendingPathExtension("backup")
 
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: resolvedURL.path) {
-            do {
-                let snapshot = try Self.loadSnapshot(from: resolvedURL)
-                regions = snapshot.regions
-                textRules = snapshot.textRules
-                masksEnabled = snapshot.masksEnabled
-                coverLastPositionEnabled = snapshot.coverLastPositionEnabled
-                textFollowSafetyCoverEnabled = snapshot.textFollowSafetyCoverEnabled
-                hasCompletedOnboarding = snapshot.hasCompletedOnboarding
-                recoveryIssue = nil
-            } catch {
-                do {
-                    let backup = try Self.loadSnapshot(from: backupURL)
-                    regions = backup.regions
-                    textRules = backup.textRules
-                    masksEnabled = backup.masksEnabled
-                    coverLastPositionEnabled = backup.coverLastPositionEnabled
-                    textFollowSafetyCoverEnabled = backup.textFollowSafetyCoverEnabled
-                    hasCompletedOnboarding = backup.hasCompletedOnboarding
-                    recoveryIssue = String(localized: "Saved masks were damaged. BlurFollow restored the last validated backup; review every mask before sharing.")
-                    preserveExistingBackup = true
-                } catch {
-                    // Corruption must never look like a successful first launch with zero masks.
-                    regions = []
-                    textRules = []
-                    masksEnabled = false
-                    coverLastPositionEnabled = true
-                    textFollowSafetyCoverEnabled = true
-                    hasCompletedOnboarding = true
-                    recoveryIssue = String(localized: "Saved masks could not be recovered. Masks are paused; recreate and check them before sharing.")
-                    preserveExistingBackup = true
-                }
+        let initial = try? Self.readInitialSnapshot(primary: resolvedURL, backup: backupURL)
+        let needsReview = initial?.needsReview ?? true
+        if let snapshot = initial?.snapshot {
+            regions = snapshot.regions
+            textRules = snapshot.textRules
+            masksEnabled = snapshot.masksEnabled
+            coverLastPositionEnabled = snapshot.coverLastPositionEnabled
+            textFollowSafetyCoverEnabled = snapshot.textFollowSafetyCoverEnabled
+            hasCompletedOnboarding = snapshot.hasCompletedOnboarding
+            if needsReview {
+                recoveryIssue = String(localized: "BlurFollow restored saved masks from a validated backup. Review every mask before sharing.")
             }
         } else {
             regions = []
             textRules = []
-            masksEnabled = true
+            masksEnabled = !needsReview
             coverLastPositionEnabled = true
             textFollowSafetyCoverEnabled = true
-            hasCompletedOnboarding = ProcessInfo.processInfo.environment["BLURFOLLOW_UI_TEST"] == "1"
-            recoveryIssue = nil
+            hasCompletedOnboarding = needsReview || ProcessInfo.processInfo.environment["BLURFOLLOW_UI_TEST"] == "1"
+            if initial == nil {
+                recoveryIssue = String(localized: "Saved masks are inaccessible. Changes are temporary. Restore file access and reopen BlurFollow before sharing.")
+            } else if needsReview {
+                recoveryIssue = String(localized: "Saved masks could not be recovered. Masks are paused; recreate and check them before sharing.")
+            }
         }
-        canPersist = true
+        if needsReview { backupAction = .preserve }
+        canPersist = initial != nil
 
         terminationCancellable = NotificationCenter.default
             .publisher(for: NSApplication.willTerminateNotification)
@@ -151,6 +136,7 @@ final class MaskStore: ObservableObject {
 
     @discardableResult
     func add(_ region: MaskRegion, hasUnlimitedAccess: Bool) -> MaskRegion? {
+        guard !containsDefinition(id: region.id) else { return nil }
         guard MaskAccessPolicy.canCreate(
             kind: region.mode.planKind,
             usage: planUsage,
@@ -158,6 +144,10 @@ final class MaskStore: ObservableObject {
         ) else { return nil }
         regions.append(region)
         return region
+    }
+
+    private func containsDefinition(id: UUID) -> Bool {
+        regions.contains { $0.id == id } || textRules.contains { $0.id == id }
     }
 
     var planUsage: MaskPlanUsage {
@@ -173,7 +163,8 @@ final class MaskStore: ObservableObject {
         _ rule: TextFollowRule,
         hasUnlimitedAccess: Bool
     ) -> TextFollowRule? {
-        guard (try? Self.validate(rule)) != nil,
+        guard !containsDefinition(id: rule.id),
+              (try? Self.validate(rule)) != nil,
               MaskAccessPolicy.canCreate(
                   kind: .textFollowRule,
                   usage: planUsage,
@@ -238,24 +229,32 @@ final class MaskStore: ObservableObject {
     }
 
     func remove(id: UUID) {
-        regions.removeAll { $0.id == id }
+        guard let index = regions.firstIndex(where: { $0.id == id }) else { return }
+        prepareDeletion()
+        regions.remove(at: index)
         trackingStates[id] = nil
     }
 
     func removeTextRule(id: UUID) {
-        textRules.removeAll { $0.id == id }
+        guard let index = textRules.firstIndex(where: { $0.id == id }) else { return }
+        prepareDeletion()
+        textRules.remove(at: index)
         trackingStates[id] = nil
     }
 
+    private func prepareDeletion() {
+        // Never rotate a deleted rule or window title into the recovery copy.
+        backupAction = regions.count + textRules.count == 1 ? .remove : .replaceAfterDeletion
+    }
+
     func removeAll() {
-        eraseBackupOnNextPersist = true
-        recoveryIssue = nil
+        backupAction = .remove
         isPerformingBatchMutation = true
         regions.removeAll()
         textRules.removeAll()
         isPerformingBatchMutation = false
         trackingStates.removeAll()
-        persistIfNeeded()
+        if persistIfNeeded() { recoveryIssue = nil }
     }
 
     func setTrackingState(_ state: TrackingState, for id: UUID) {
@@ -264,8 +263,7 @@ final class MaskStore: ObservableObject {
     }
 
     func acknowledgeRecoveryIssue() {
-        recoveryIssue = nil
-        persistIfNeeded()
+        if persistIfNeeded() { recoveryIssue = nil }
     }
 
     private func persistCollectionChangeIfNeeded() {
@@ -309,44 +307,93 @@ final class MaskStore: ObservableObject {
         return try JSONEncoder.blurFollow.encode(snapshot)
     }
 
-    private func persistIfNeeded() {
+    @discardableResult
+    private func persistIfNeeded() -> Bool {
         pendingPersistenceTask?.cancel()
         pendingPersistenceTask = nil
         persistenceDeadline = nil
-        guard canPersist else { return }
+        guard canPersist else { return false }
         do {
-            let fileManager = FileManager.default
-            try fileManager.createDirectory(
+            // Validate the new state before touching either saved copy.
+            let next = try exportData()
+            try FileManager.default.createDirectory(
                 at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
             )
 
-            // Only promote a known-valid current snapshot to backup. A corrupt primary file must
-            // never overwrite the last recovery point.
-            if !eraseBackupOnNextPersist,
-               !preserveExistingBackup,
-               fileManager.fileExists(atPath: storageURL.path),
-               (try? Self.loadSnapshot(from: storageURL)) != nil {
-                let currentData = try Data(contentsOf: storageURL)
-                try currentData.write(to: backupURL, options: .atomic)
+            switch backupAction {
+            case .rotate:
+                if let current = try Self.readIfPresent(storageURL) {
+                    // Preserve the previous recovery point on an identical save.
+                    if current == next {
+                        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storageURL.path)
+                        return true
+                    }
+                    // Copy exactly the bytes that passed validation.
+                    if (try? Self.decode(current)) != nil {
+                        try Self.write(current, to: backupURL)
+                    }
+                }
+            case .replaceAfterDeletion:
+                try Self.write(next, to: backupURL)
+            case .preserve, .remove:
+                break
             }
 
-            try exportData().write(to: storageURL, options: .atomic)
-            if eraseBackupOnNextPersist, fileManager.fileExists(atPath: backupURL.path) {
-                try fileManager.removeItem(at: backupURL)
+            try Self.write(next, to: storageURL)
+            if backupAction == .remove, unlink(backupURL.path) != 0, errno != ENOENT {
+                throw CocoaError(.fileWriteUnknown)
             }
-            eraseBackupOnNextPersist = false
-            preserveExistingBackup = false
+            backupAction = .rotate
+            return true
         } catch {
             recoveryIssue = String.localizedStringWithFormat(
                 String(localized: "BlurFollow could not save mask settings: %@"),
                 error.localizedDescription
             )
+            return false
         }
     }
 
-    private static func loadSnapshot(from url: URL) throws -> Snapshot {
-        let data = try Data(contentsOf: url)
+    private static func write(_ data: Data, to url: URL) throws {
+        // Names, titles and literal text rules can all be sensitive. Stage in
+        // the same directory with owner-only permissions before publication.
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { _ = unlink(temporary.path) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(temporary.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private static func readInitialSnapshot(
+        primary: URL, backup: URL
+    ) throws -> (snapshot: Snapshot?, needsReview: Bool) {
+        // Propagate I/O errors separately from invalid JSON. A temporary read
+        // failure must not allow a blank store to replace existing masks.
+        let data = try readIfPresent(primary)
+        if let data, let snapshot = try? decode(data) { return (snapshot, false) }
+        if let saved = try readIfPresent(backup) { return (try? decode(saved), true) }
+        // Only two absent files mean first launch.
+        return (nil, data != nil)
+    }
+
+    private static func readIfPresent(_ url: URL) throws -> Data? {
+        do {
+            let current = URL(fileURLWithPath: url.path)
+            guard try current.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private static func decode(_ data: Data) throws -> Snapshot {
         let snapshot = try JSONDecoder.blurFollow.decode(Snapshot.self, from: data)
         try validate(snapshot)
         return snapshot

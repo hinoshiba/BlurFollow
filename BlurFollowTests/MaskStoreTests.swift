@@ -657,6 +657,147 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertFalse(restored.regions.first?.isEnabled ?? true)
     }
 
+    func testIndividualDeletionCannotRestoreRemovedMasksOrTextRules() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let store = MaskStore(storageURL: url)
+        let keep = try XCTUnwrap(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let window = try XCTUnwrap(store.add(makeWindowRegion(index: 2), hasUnlimitedAccess: true))
+        let rule = try XCTUnwrap(store.addTextRule(makeTextRule(index: 3), hasUnlimitedAccess: true))
+        store.remove(id: window.id)
+        let firstBackup = MaskStore(storageURL: backup)
+        XCTAssertEqual(firstBackup.regions.map(\.id), [keep.id])
+        XCTAssertEqual(firstBackup.textRules.map(\.id), [rule.id])
+
+        store.removeTextRule(id: rule.id)
+        for path in [url, backup] {
+            let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            let saved = try Data(contentsOf: path)
+            XCTAssertNil(saved.range(of: Data(rule.pattern.utf8)))
+            XCTAssertNil(saved.range(of: Data(try XCTUnwrap(window.windowAnchor).windowTitle.utf8)))
+        }
+
+        try Data("damaged".utf8).write(to: url)
+        let restored = MaskStore(storageURL: url)
+        XCTAssertEqual(restored.regions.map(\.id), [keep.id])
+        XCTAssertTrue(restored.textRules.isEmpty)
+        XCTAssertNotNil(restored.recoveryIssue)
+        restored.acknowledgeRecoveryIssue()
+        XCTAssertNil(restored.recoveryIssue)
+        restored.remove(id: keep.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+        XCTAssertTrue(MaskStore(storageURL: url).regions.isEmpty)
+    }
+
+    func testMissingPrimaryAlsoRequiresReviewUnlessBothFilesAreAbsent() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let store = MaskStore(storageURL: url)
+        XCTAssertNil(store.recoveryIssue)
+        let mask = try XCTUnwrap(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        store.masksEnabled.toggle()
+        try FileManager.default.removeItem(at: url)
+        let restored = MaskStore(storageURL: url)
+        XCTAssertEqual(restored.regions.map(\.id), [mask.id])
+        XCTAssertNotNil(restored.recoveryIssue)
+        try Data("broken".utf8).write(to: backup)
+        let paused = MaskStore(storageURL: url)
+        XCTAssertNotNil(paused.recoveryIssue)
+        XCTAssertFalse(paused.masksEnabled)
+        XCTAssertTrue(paused.textFollowSafetyCoverEnabled)
+    }
+
+    func testUnchangedOrInvalidSaveCannotReplaceAValidRecoveryPoint() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let store = MaskStore(storageURL: url)
+        var mask = try XCTUnwrap(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let previous = try Data(contentsOf: url)
+        store.masksEnabled.toggle()
+        let current = try Data(contentsOf: url)
+        XCTAssertNotEqual(current, previous)
+        store.update(mask)
+        XCTAssertEqual(try Data(contentsOf: backup), previous)
+        mask.granularity = .infinity
+        store.update(mask)
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: backup), previous)
+        XCTAssertEqual(try Data(contentsOf: url), current)
+    }
+
+    func testTemporarilyInaccessibleParentDoesNotOverwriteSavedMasksAfterRecovery() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: directory) }
+        let container = directory.appendingPathComponent("store")
+        let saved = directory.appendingPathComponent("saved")
+        let url = container.appendingPathComponent("Masks.json")
+        let original = MaskStore(storageURL: url)
+        XCTAssertNotNil(original.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let expected = try Data(contentsOf: url)
+        try files.moveItem(at: container, to: saved)
+        try Data([1]).write(to: container)
+        let session = MaskStore(storageURL: url)
+        XCTAssertFalse(session.canPersist)
+        XCTAssertFalse(session.masksEnabled)
+        XCTAssertNotNil(session.recoveryIssue)
+        try files.removeItem(at: container)
+        try files.moveItem(at: saved, to: container)
+        session.coverLastPositionEnabled.toggle()
+        session.acknowledgeRecoveryIssue()
+        XCTAssertNotNil(session.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: url), expected)
+        XCTAssertEqual(MaskStore(storageURL: url).regions.map(\.id), original.regions.map(\.id))
+    }
+
+    func testClearNeverRemovesADirectoryInPlaceOfTheBackup() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = FileManager.default
+        defer { try? files.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let marker = backup.appendingPathComponent("unrelated")
+        let store = MaskStore(storageURL: url)
+        XCTAssertNotNil(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        try files.createDirectory(at: backup, withIntermediateDirectories: false)
+        try Data([1]).write(to: marker)
+        store.removeAll()
+        XCTAssertNotNil(store.recoveryIssue)
+        store.acknowledgeRecoveryIssue()
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: marker), Data([1]))
+        try files.removeItem(at: backup)
+        store.acknowledgeRecoveryIssue()
+        XCTAssertNil(store.recoveryIssue)
+        XCTAssertTrue(MaskStore(storageURL: url).regions.isEmpty)
+    }
+
+    func testIdentifiersMustBeUniqueAcrossMasksAndTextRulesBeforePublishing() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        var mask = try XCTUnwrap(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        var rule = try XCTUnwrap(store.addTextRule(makeTextRule(index: 1), hasUnlimitedAccess: true))
+        let before = try Data(contentsOf: url)
+        XCTAssertNil(store.add(mask, hasUnlimitedAccess: true))
+        XCTAssertNil(store.addTextRule(rule, hasUnlimitedAccess: true))
+        (mask.id, rule.id) = (rule.id, mask.id)
+        XCTAssertNil(store.add(mask, hasUnlimitedAccess: true))
+        XCTAssertNil(store.addTextRule(rule, hasUnlimitedAccess: true))
+        XCTAssertEqual(store.regions.count, 1)
+        XCTAssertEqual(store.textRules.count, 1)
+        XCTAssertNil(store.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+    }
+
     func testCorruptPrimaryRestoresValidatedBackupAndBlocksReadiness() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)

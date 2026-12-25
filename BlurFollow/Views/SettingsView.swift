@@ -29,14 +29,16 @@ struct SettingsView: View {
                                 Text(issue)
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                Text("Inspect every mask first. Continuing only acknowledges the warning; it does not prove the masks are correctly placed.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Button("I reviewed the masks — continue") {
-                                    store.acknowledgeRecoveryIssue()
+                                if store.canPersist {
+                                    Text("Inspect every mask first. Continuing only acknowledges the warning; it does not prove the masks are correctly placed.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Button("I reviewed the masks — continue") {
+                                        store.acknowledgeRecoveryIssue()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(BlurFollowTheme.amber)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(BlurFollowTheme.amber)
                             }
                             Spacer()
                         }
