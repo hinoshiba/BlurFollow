@@ -117,6 +117,7 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
     var hasRenderablePreview: Bool {
         !savedDataNeedsReview
             && isRunning && hasRenderableConfiguration && hasFrame && !frameIsCovered
+            && displayedFrame?.isCurrent() == true
     }
 
     private let store: MaskStore
@@ -133,8 +134,8 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
         }
     }
     private var cancellables: Set<AnyCancellable> = []
-    private var freshnessTimer: Timer?
-    private var lastFrameDate = Date.distantPast
+    private var displayedFrame: SharePreviewFrameFreshness?
+    private var expiryTask: Task<Void, Never>?
     private var captureGeneration: UInt64 = 0
     private var activeMaskRevision: UInt64 = 0
     private var sourceBundleIdentifier = ""
@@ -206,27 +207,25 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
         processor.onDelivery = { [weak self] delivery in
             guard let self else { return }
             switch delivery {
-            case .frame(let image, let generation, let maskRevision, let isBlocked):
+            case .frame(let image, let generation, let maskRevision, let isBlocked, let freshness):
                 guard self.captureGeneration == generation,
                       self.activeMaskRevision == maskRevision,
                       self.sourceWindowID != nil else { return }
-                self.setFrameImage(image)
-                if self.frameIsCovered != isBlocked {
-                    self.invalidateReview()
-                    self.frameIsCovered = isBlocked
+                guard freshness.isCurrent() else {
+                    self.clearPreview()
+                    return
                 }
-                self.lastFrameDate = Date()
-            case .heartbeat(let generation, let maskRevision):
-                guard self.captureGeneration == generation,
-                      self.activeMaskRevision == maskRevision,
-                      self.sourceWindowID != nil else { return }
-                self.lastFrameDate = Date()
+                // If the main actor was busy beyond the old deadline, a new
+                // capture can arrive before the waiting cleanup gets its turn.
+                let expired = self.displayedFrame?.isCurrent() == false
+                self.watchExpiry(of: freshness)
+                self.setFrameImage(image)
+                if expired || self.frameIsCovered != isBlocked { self.invalidateReview() }
+                if self.frameIsCovered != isBlocked { self.frameIsCovered = isBlocked }
             case .clear(let generation, let maskRevision):
                 guard self.captureGeneration == generation,
                       self.activeMaskRevision == maskRevision else { return }
-                if self.hasFrame || !self.frameIsCovered { self.invalidateReview() }
-                self.setFrameImage(nil)
-                if !self.frameIsCovered { self.frameIsCovered = true }
+                self.clearPreview()
             }
         }
 
@@ -244,13 +243,9 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
         ).sink { [weak self] regions, recoveryIssue, _ in
             self?.updateProcessor(regions: regions, recoveryIssue: recoveryIssue)
         }.store(in: &cancellables)
-
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.clearStaleFrameIfNeeded() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        freshnessTimer = timer
     }
+
+    deinit { expiryTask?.cancel() }
 
     func start(_ selection: PickedWindow) async {
         captureGeneration &+= 1
@@ -271,7 +266,6 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
         sourceBundleIdentifier = selection.candidate.bundleIdentifier
         sourceApplicationName = selection.candidate.applicationName
         sourceProcessID = selection.candidate.processID
-        lastFrameDate = .distantPast
         setFrameImage(nil)
         if !frameIsCovered { frameIsCovered = true }
 
@@ -585,17 +579,39 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
         )
     }
 
-    private func clearStaleFrameIfNeeded() {
-        guard isRunning, hasFrame else { return }
-        if Date().timeIntervalSince(lastFrameDate) > 1.25 {
-            // A minimized, closed, or suspended source must not leave a believable old frame.
-            setFrameImage(nil)
-            if !frameIsCovered { frameIsCovered = true }
-            invalidateReview()
+    /// One sleeper follows the current frame. New pixels and valid idle
+    /// callbacks can extend the deadline without scheduling main-actor work.
+    private func watchExpiry(of frame: SharePreviewFrameFreshness) {
+        displayedFrame = frame
+        guard expiryTask == nil else { return }
+        expiryTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            while !Task.isCancelled, let deadline = self?.displayedFrame?.deadline {
+                do {
+                    try await clock.sleep(until: deadline, tolerance: .zero)
+                } catch { return }
+                guard !Task.isCancelled else { return }
+                if self?.displayedFrame?.isCurrent() == false {
+                    self?.clearPreview()
+                    return
+                }
+            }
         }
     }
 
+    private func clearPreview() {
+        processor.discardExpiredFrame()
+        if hasFrame || !frameIsCovered { invalidateReview() }
+        setFrameImage(nil)
+        if !frameIsCovered { frameIsCovered = true }
+    }
+
     private func setFrameImage(_ image: CGImage?) {
+        if image == nil {
+            expiryTask?.cancel()
+            expiryTask = nil
+            displayedFrame = nil
+        }
         framePresenter.present(image)
         let hasNewFrame = image != nil
         if hasFrame != hasNewFrame { hasFrame = hasNewFrame }
@@ -662,9 +678,35 @@ final class SharePreviewSession: NSObject, ObservableObject, SCStreamDelegate {
     }
 }
 
+/// Freshness follows a source sample through rendering, cached re-composition
+/// and delivery. Only an uninterrupted sequence of idle callbacks may keep
+/// that same sample current. A wall-clock adjustment cannot extend its life.
+final class SharePreviewFrameFreshness: Sendable {
+    private static let lifetime = Duration.milliseconds(1_250)
+    private let expiry: OSAllocatedUnfairLock<ContinuousClock.Instant>
+
+    init(at received: ContinuousClock.Instant = .now) {
+        expiry = OSAllocatedUnfairLock(initialState: received.advanced(by: Self.lifetime))
+    }
+
+    var deadline: ContinuousClock.Instant { expiry.withLock { $0 } }
+
+    func isCurrent(at now: ContinuousClock.Instant = .now) -> Bool {
+        now < deadline
+    }
+
+    @discardableResult
+    func observeIdle(at now: ContinuousClock.Instant = .now) -> Bool {
+        expiry.withLock { deadline in
+            guard now < deadline else { return false }
+            deadline = max(deadline, now.advanced(by: Self.lifetime))
+            return true
+        }
+    }
+}
+
 enum SharePreviewDelivery {
-    case frame(CGImage, generation: UInt64, maskRevision: UInt64, isBlocked: Bool)
-    case heartbeat(generation: UInt64, maskRevision: UInt64)
+    case frame(CGImage, generation: UInt64, maskRevision: UInt64, isBlocked: Bool, freshness: SharePreviewFrameFreshness)
     case clear(generation: UInt64, maskRevision: UInt64)
 }
 
@@ -1080,9 +1122,8 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         var frameChangeDetector = SharePreviewFrameChangeDetector()
         var fingerprintAssessmentGate = SharePreviewFingerprintAssessmentGate()
         var hasObservedSourceFrame = false
-        var lastSourceActivityDate = Date.distantPast
+        var freshness: SharePreviewFrameFreshness?
         var lastExtent: CGRect?
-        var lastHeartbeatDate = Date.distantPast
     }
 
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -1153,12 +1194,11 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             frameChangeDetector: SharePreviewFrameChangeDetector(),
             fingerprintAssessmentGate: SharePreviewFingerprintAssessmentGate(),
             hasObservedSourceFrame: false,
-            lastSourceActivityDate: .distantPast,
-            lastExtent: nil,
-            lastHeartbeatDate: .distantPast
+            freshness: nil,
+            lastExtent: nil
         )
-        stateLock.unlock()
         cancelPendingRender()
+        stateLock.unlock()
         return revision
     }
 
@@ -1186,8 +1226,8 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         let shouldRerender = !state.requiresFullCover
             && state.hasRenderableConfiguration
             && !Self.dynamicContentRequiresFullCover(state)
-        stateLock.unlock()
         cancelPendingRender(clearLatestFrame: false)
+        stateLock.unlock()
         if shouldRerender { rerenderLatestCompleteFrame() }
         return revision
     }
@@ -1223,8 +1263,9 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         state.fingerprintAssessmentGate.reset()
         state.hasObservedSourceFrame = false
         state.lastExtent = nil
-        stateLock.unlock()
+        state.freshness = nil
         cancelPendingRender()
+        stateLock.unlock()
     }
 
     func stream(
@@ -1269,11 +1310,6 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             if observeDynamicContentIdleFrame(attachments: attachments, for: stream) {
                 rerenderLatestCompleteFrame()
             }
-            emitHeartbeatIfNeeded(
-                generation: snapshot.generation,
-                maskRevision: snapshot.maskRevision,
-                streamID: snapshot.streamID
-            )
         case .blank, .suspended, .stopped:
             scheduleRender(
                 RenderInput(kind: .blocked, sampleBuffer: sampleBuffer, attachments: nil, snapshot: snapshot),
@@ -1292,6 +1328,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         attachments: [SCStreamFrameInfo: Any],
         for stream: SCStream
     ) -> State? {
+        let receivedAt = ContinuousClock.now
         // Missing or malformed damage metadata is deliberately represented as nil; the barrier
         // treats it as changed content. Display time is WindowServer mach absolute time and is the
         // only safe ordering relation with Text Follow's independent capture stream.
@@ -1335,7 +1372,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         )
         let isFirstSourceFrame = !state.hasObservedSourceFrame
         state.hasObservedSourceFrame = true
-        state.lastSourceActivityDate = Date()
+        state.freshness = SharePreviewFrameFreshness(at: receivedAt)
         // Commit changed/unknown damage before releasing the assessment gate. Both mutations occur
         // under stateLock, so no renderer can observe an open interval between them.
         state.dynamicContentBarrier.observeFrame(
@@ -1387,7 +1424,10 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         stateLock.lock()
         defer { stateLock.unlock() }
         guard state.streamID == ObjectIdentifier(stream) else { return false }
-        state.lastSourceActivityDate = Date()
+        guard state.freshness?.observeIdle() == true else {
+            discardExpiredFrameLocked()
+            return false
+        }
         return state.dynamicContentBarrier.observeIdleFrame(displayTime: displayTime)
             && !state.requiresFullCover
             && state.hasRenderableConfiguration
@@ -1400,7 +1440,8 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         // replace its pending work between the check and mutation.
         stateLock.lock()
         guard state.streamID == input.snapshot.streamID,
-              state.generation == input.snapshot.generation else {
+              state.generation == input.snapshot.generation,
+              input.kind == .blocked || state.freshness === input.snapshot.freshness else {
             stateLock.unlock()
             return
         }
@@ -1424,6 +1465,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             latestCompleteInput = scheduledInput
         case .blocked:
             // Invalid/blank/stopped content makes the cached source sample untrustworthy.
+            state.freshness = nil
             latestCompleteInput = nil
         }
         renderSlot.submit(scheduledInput)
@@ -1446,20 +1488,41 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         }
     }
 
+    func discardExpiredFrame() {
+        stateLock.lock()
+        discardExpiredFrameLocked()
+        stateLock.unlock()
+    }
+
+    private func discardExpiredFrameLocked() {
+        guard let freshness = state.freshness, !freshness.isCurrent() else { return }
+        state.freshness = nil
+        renderLock.lock()
+        latestCompleteInput = nil
+        renderSlot.cancel()
+        renderLock.unlock()
+    }
+
+    // Called under stateLock so a new revision cannot submit work in the
+    // interval between the revision change and invalidating old work.
     private func cancelPendingRender(clearLatestFrame: Bool = true) {
         renderLock.lock()
         renderSlot.cancel()
         if clearLatestFrame { latestCompleteInput = nil }
+        deliveryLock.lock()
+        pendingDelivery = nil
+        deliveryLock.unlock()
         renderLock.unlock()
     }
 
     private func rerenderLatestCompleteFrame() {
         stateLock.lock()
+        discardExpiredFrameLocked()
         let barrierSnapshot = state.dynamicContentBarrier.snapshot
         guard state.streamID != nil,
               !state.requiresFullCover,
               state.hasRenderableConfiguration,
-              Date().timeIntervalSince(state.lastSourceActivityDate) <= 1.25,
+              state.freshness?.isCurrent() == true,
               !Self.dynamicContentRequiresFullCover(state) else {
             stateLock.unlock()
             return
@@ -1470,6 +1533,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         renderLock.lock()
         guard let cached = latestCompleteInput,
               cached.snapshot.streamID == state.streamID,
+              cached.snapshot.freshness === state.freshness,
               let attachments = cached.attachments,
               SharePreviewCachedFrameFreshnessPolicy.canRebase(
                   cachedDisplayTime: Self.machAbsoluteTime(from: attachments[.displayTime]),
@@ -1565,6 +1629,9 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
         attachments: [SCStreamFrameInfo: Any],
         snapshot: State
     ) -> SharePreviewDelivery {
+        guard let freshness = snapshot.freshness, freshness.isCurrent() else {
+            return .clear(generation: snapshot.generation, maskRevision: snapshot.maskRevision)
+        }
         guard let pixelBuffer = sampleBuffer.imageBuffer else {
             return renderBlocked(pixelBuffer: nil, snapshot: snapshot)
         }
@@ -1622,7 +1689,8 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             image,
             generation: snapshot.generation,
             maskRevision: snapshot.maskRevision,
-            isBlocked: outputIsBlocked
+            isBlocked: outputIsBlocked,
+            freshness: freshness
         )
     }
 
@@ -1671,26 +1739,9 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
             image,
             generation: generation,
             maskRevision: maskRevision,
-            isBlocked: true
+            isBlocked: true,
+            freshness: SharePreviewFrameFreshness()
         )
-    }
-
-    private func emitHeartbeatIfNeeded(
-        generation: UInt64,
-        maskRevision: UInt64,
-        streamID: ObjectIdentifier?
-    ) {
-        stateLock.lock()
-        let now = Date()
-        let isCurrent = state.streamID == streamID
-            && state.generation == generation
-            && state.maskRevision == maskRevision
-        let shouldEmit = isCurrent && now.timeIntervalSince(state.lastHeartbeatDate) >= 0.4
-        if shouldEmit { state.lastHeartbeatDate = now }
-        stateLock.unlock()
-        if shouldEmit {
-            enqueue(.heartbeat(generation: generation, maskRevision: maskRevision))
-        }
     }
 
     private func remember(extent: CGRect, streamID: ObjectIdentifier?) {
@@ -1707,15 +1758,7 @@ final class SharePreviewFrameProcessor: NSObject, SCStreamOutput, @unchecked Sen
 
     func enqueue(_ delivery: SharePreviewDelivery) {
         deliveryLock.lock()
-        switch delivery {
-        case .heartbeat:
-            // A heartbeat carries no pixels. It may refresh an otherwise idle session, but it
-            // must never erase a pending covered frame or clear event before MainActor sees it.
-            if pendingDelivery == nil { pendingDelivery = delivery }
-        case .frame, .clear:
-            // Visual deliveries are ordered by recency and may replace any older pending item.
-            pendingDelivery = delivery
-        }
+        pendingDelivery = delivery
         let shouldSchedule = !deliveryScheduled
         if shouldSchedule { deliveryScheduled = true }
         deliveryLock.unlock()
