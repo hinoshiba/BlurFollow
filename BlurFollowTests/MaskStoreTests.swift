@@ -313,6 +313,83 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertTrue(store.textRules.isEmpty)
     }
 
+    func testLiveTextEditsStillRejectInvalidChanges() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MaskStore(storageURL: directory.appendingPathComponent("Masks.json"))
+        let literal = try XCTUnwrap(store.addTextRule(
+            makeTextRule(index: 1, mode: .exact, pattern: "["), hasUnlimitedAccess: false
+        ))
+        var rule = literal
+        rule.matchMode = .regex
+        store.updateTextRuleLive(rule)
+        XCTAssertEqual(store.textRules, [literal])
+
+        rule.pattern = "[A-Z]+"
+        store.updateTextRuleLive(rule)
+        for index in 0..<1_000 {
+            rule.strength = Double(index) / 1_000
+            store.updateTextRuleLive(rule)
+        }
+        XCTAssertEqual(store.textRules, [rule])
+        var bad = rule
+        bad.pattern = "["
+        store.updateTextRuleLive(bad)
+        bad = rule
+        bad.windowAnchor.windowID = 0
+        store.updateTextRuleLive(bad)
+        bad = rule
+        bad.padding = .nan
+        store.updateTextRuleLive(bad)
+        XCTAssertEqual(store.textRules, [rule])
+
+        // Canonical string equality must not bypass the UTF-8 pattern limit.
+        rule.matchMode = .exact
+        rule.pattern = String(repeating: "é", count: 180)
+        store.updateTextRuleLive(rule)
+        bad = rule
+        bad.pattern = String(repeating: "e\u{301}", count: 180)
+        bad.strength = 0.1
+        XCTAssertEqual(rule.pattern, bad.pattern)
+        XCTAssertGreaterThan(bad.pattern.utf8.count, TextFollowRule.maximumPatternLength)
+        store.updateTextRuleLive(bad)
+        XCTAssertEqual(store.textRules.first?.strength, rule.strength)
+        store.flushPersistence()
+        XCTAssertEqual(try store.exportData(), try Data(contentsOf: directory.appendingPathComponent("Masks.json")))
+    }
+
+    func testLiveEditsExtendTheSameDeadlineAndFlushAfterAnImmediateWrite() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        var region = try XCTUnwrap(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: false))
+        region.strength = 0.2
+        store.updateLive(region)
+        store.masksEnabled = false
+        XCTAssertEqual(try Data(contentsOf: url), try store.exportData())
+
+        region.strength = 0.4
+        store.updateLive(region)
+        try await Task.sleep(for: .milliseconds(40))
+        // If the scheduler suspended the test, the first edit may already be on disk.
+        let previous = try Data(contentsOf: url)
+        region.strength = 0.7
+        store.updateLive(region)
+        let expected = try store.exportData()
+        XCTAssertNotEqual(previous, expected)
+        XCTAssertEqual(try Data(contentsOf: url), previous)
+
+        // Allow a busy runner to deliver the scheduled write later than the deadline.
+        for _ in 0..<100 {
+            if try Data(contentsOf: url) == expected { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(try Data(contentsOf: url), expected)
+        XCTAssertEqual(try Data(contentsOf: url.appendingPathExtension("backup")), previous)
+        XCTAssertNil(store.recoveryIssue)
+    }
+
     func testLiveTextRuleUpdatePublishesNewestValueAndCoalescesPersistence() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
