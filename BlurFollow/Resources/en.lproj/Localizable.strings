@@ -210,6 +210,7 @@
 "Saved data needs review" = "Saved data needs review";
 "Saved mask data could not be validated." = "Saved mask data could not be validated.";
 "Saved masks could not be recovered. Masks are paused; recreate and check them before sharing." = "Saved masks could not be recovered. Masks are paused; recreate and check them before sharing.";
+"Saved masks changed elsewhere. Changes here are temporary. Reopen BlurFollow to load the latest masks before sharing." = "Saved masks changed elsewhere. Changes here are temporary. Reopen BlurFollow to load the latest masks before sharing.";
 "Saved masks are inaccessible. Changes are temporary. Restore file access and reopen BlurFollow before sharing." = "Saved masks are inaccessible. Changes are temporary. Restore file access and reopen BlurFollow before sharing.";
 "BlurFollow restored saved masks from a validated backup. Review every mask before sharing." = "BlurFollow restored saved masks from a validated backup. Review every mask before sharing.";
 "Scanning text" = "Scanning text";

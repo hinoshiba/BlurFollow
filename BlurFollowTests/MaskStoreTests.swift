@@ -1,3 +1,4 @@
+import Darwin
 import Combine
 import XCTest
 @testable import BlurFollow
@@ -1092,6 +1093,103 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertNotNil(store.recoveryIssue)
         XCTAssertEqual(try Data(contentsOf: backup), previous)
         XCTAssertEqual(try Data(contentsOf: url), current)
+    }
+
+    func testAnotherSessionsDeletionSurvivesAQueuedLiveEditAndAStaleClear() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let writer = MaskStore(storageURL: url)
+        let added = try XCTUnwrap(writer.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let old = MaskStore(storageURL: url)
+        var change = added
+        change.name = "Pending edit"
+        old.updateLive(change)
+        writer.removeAll()
+        let cleared = try Data(contentsOf: url)
+        old.flushPersistence()
+        XCTAssertFalse(old.canPersist)
+        XCTAssertNotNil(old.recoveryIssue)
+        old.acknowledgeRecoveryIssue()
+        XCTAssertNotNil(old.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: url), cleared)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("backup").path))
+
+        let stale = MaskStore(storageURL: url)
+        let next = try XCTUnwrap(writer.add(makeDisplayRegion(index: 2), hasUnlimitedAccess: true))
+        stale.removeAll()
+        XCTAssertFalse(stale.canPersist)
+        XCTAssertNotNil(stale.recoveryIssue)
+        XCTAssertEqual(MaskStore(storageURL: url).regions.map(\.id), [next.id])
+    }
+
+    func testRecoveryCannotOverwriteAChangedBackupOrRestoredPrimary() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let backup = url.appendingPathExtension("backup")
+        let writer = MaskStore(storageURL: url)
+        XCTAssertNotNil(writer.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        writer.coverLastPositionEnabled.toggle()
+        let latest = try Data(contentsOf: url)
+        let earlier = try Data(contentsOf: backup)
+        let damaged = Data("damaged".utf8)
+        try damaged.write(to: url)
+        let recovered = MaskStore(storageURL: url)
+        XCTAssertTrue(recovered.canPersist)
+        try latest.write(to: backup, options: .atomic)
+        recovered.acknowledgeRecoveryIssue()
+        XCTAssertFalse(recovered.canPersist)
+        XCTAssertEqual(try Data(contentsOf: url), damaged)
+        XCTAssertEqual(try Data(contentsOf: backup), latest)
+
+        let restored = MaskStore(storageURL: url)
+        try earlier.write(to: url, options: .atomic)
+        restored.removeAll()
+        XCTAssertNotNil(restored.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: url), earlier)
+        XCTAssertEqual(try Data(contentsOf: backup), latest)
+    }
+
+    func testDirectoryContentionCanRetryWithoutClobberingTheLastSnapshot() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        XCTAssertNotNil(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let saved = try Data(contentsOf: url)
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return XCTFail("Could not open fixture directory") }
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        store.coverLastPositionEnabled.toggle()
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertTrue(store.canPersist)
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        store.acknowledgeRecoveryIssue()
+        XCTAssertNil(store.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: url), try store.exportData())
+        XCTAssertEqual(try Data(contentsOf: url.appendingPathExtension("backup")), saved)
+    }
+
+    func testRedirectedConfigurationFolderIsRejectedOnOpenAndOnSave() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        let original = directory.appendingPathComponent("original")
+        let other = directory.appendingPathComponent("other")
+        let url = original.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        XCTAssertNotNil(store.add(makeDisplayRegion(index: 1), hasUnlimitedAccess: true))
+        let saved = try Data(contentsOf: url)
+        try files.moveItem(at: original, to: other)
+        try files.createSymbolicLink(at: original, withDestinationURL: other)
+        XCTAssertFalse(MaskStore(storageURL: url).canPersist)
+        store.removeAll()
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertEqual(try Data(contentsOf: other.appendingPathComponent("Masks.json")), saved)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: other.path), ["Masks.json"])
     }
 
     func testTemporarilyInaccessibleParentDoesNotOverwriteSavedMasksAfterRecovery() throws {

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Combine
+import CryptoKit
 
 @MainActor
 final class MaskStore: ObservableObject {
@@ -27,7 +28,14 @@ final class MaskStore: ObservableObject {
 
     private let storageURL: URL
     private let backupURL: URL
-    private(set) var canPersist = false
+    // Track the exact bytes that were validated. A recovery session also
+    // depends on the backup while the primary is missing or unrecognized.
+    private enum Revision {
+        case validated(SHA256.Digest)
+        case fallback(primary: SHA256.Digest?, backup: SHA256.Digest?)
+    }
+    private var revision: Revision?
+    var canPersist: Bool { revision != nil }
     private enum BackupAction {
         case rotate, preserve, replaceAfterDeletion, remove
     }
@@ -127,7 +135,7 @@ final class MaskStore: ObservableObject {
             }
         }
         if needsReview { backupAction = .preserve }
-        canPersist = initial != nil
+        revision = initial?.revision
 
         terminationCancellable = NotificationCenter.default
             .publisher(for: NSApplication.willTerminateNotification)
@@ -366,34 +374,46 @@ final class MaskStore: ObservableObject {
         pendingPersistenceTask?.cancel()
         pendingPersistenceTask = nil
         persistenceDeadline = nil
-        guard canPersist else { return false }
+        guard let revision else { return false }
         do {
             // Validate the new state before touching either saved copy.
             let next = try exportData()
-            try FileManager.default.createDirectory(
-                at: storageURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+            guard let folder = try Self.openFolder(for: storageURL, create: true) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            defer { close(folder) }
+            // The directory stays stable when atomic replacement changes the
+            // primary inode. Never block the main actor on another writer.
+            guard flock(folder, LOCK_EX | LOCK_NB) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            defer { flock(folder, LOCK_UN) }
 
+            let current = try Self.readIfPresent(storageURL, in: folder)
+            guard try matches(revision, primary: current, in: folder) else {
+                self.revision = nil
+                recoveryIssue = String(localized: "Saved masks changed elsewhere. Changes here are temporary. Reopen BlurFollow to load the latest masks before sharing.")
+                return false
+            }
+            if backupAction == .rotate, current == next { return true }
+            let nextRevision = SHA256.hash(data: next)
             switch backupAction {
             case .rotate:
-                if let current = try Self.readIfPresent(storageURL) {
-                    // Preserve the previous recovery point on an identical save.
-                    if current == next { return true }
-                    // Copy exactly the bytes that passed validation.
-                    if (try? Self.decode(current)) != nil {
-                        try Self.write(current, to: backupURL)
-                    }
+                if let current {
+                    // A matching validated revision can be rotated directly.
+                    try Self.write(current, to: backupURL, in: folder)
                 }
             case .replaceAfterDeletion:
-                try Self.write(next, to: backupURL)
+                try Self.write(next, to: backupURL, in: folder)
+                if case let .fallback(primary, _) = revision {
+                    self.revision = .fallback(primary: primary, backup: nextRevision)
+                }
             case .preserve, .remove:
                 break
             }
 
-            try Self.write(next, to: storageURL)
-            if backupAction == .remove, unlink(backupURL.path) != 0, errno != ENOENT {
+            try Self.write(next, to: storageURL, in: folder)
+            self.revision = .validated(nextRevision)
+            if backupAction == .remove,
+               unlinkat(folder, backupURL.lastPathComponent, 0) != 0, errno != ENOENT {
                 throw CocoaError(.fileWriteUnknown)
             }
             backupAction = .rotate
@@ -407,46 +427,77 @@ final class MaskStore: ObservableObject {
         }
     }
 
-    private static func write(_ data: Data, to url: URL) throws {
-        // Names, titles and literal text rules can all be sensitive. Stage in
-        // the same directory with owner-only permissions before publication.
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    private func matches(_ revision: Revision, primary: Data?, in folder: Int32) throws -> Bool {
+        let digest = primary.map { SHA256.hash(data: $0) }
+        switch revision {
+        case let .validated(expected):
+            return digest == expected
+        case let .fallback(expected, backup):
+            guard digest == expected else { return false }
+            let saved = try Self.readIfPresent(backupURL, in: folder)
+            return saved.map { SHA256.hash(data: $0) } == backup
+        }
+    }
+
+    private static func openFolder(for url: URL, create: Bool = false) throws -> Int32? {
+        let folder = url.deletingLastPathComponent()
+        let descriptor = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        if descriptor >= 0 { return descriptor }
+        guard errno == ENOENT else { throw CocoaError(.fileReadUnknown) }
+        guard create else { return nil }
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        return try openFolder(for: url)
+    }
+
+    private static func write(_ data: Data, to url: URL, in folder: Int32) throws {
+        // Resolve all names relative to the same checked directory. Stage
+        // sensitive titles and patterns with owner-only access before publication.
+        let temporary = ".\(UUID().uuidString).tmp"
+        let descriptor = openat(folder, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { _ = unlink(temporary.path) }
+        defer { _ = unlinkat(folder, temporary, 0) }
         try handle.write(contentsOf: data)
         try handle.close()
-        guard rename(temporary.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        guard renameat(folder, temporary, folder, url.lastPathComponent) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 
     private static func readInitialSnapshot(
         primary: URL, backup: URL
-    ) throws -> (snapshot: Snapshot?, needsReview: Bool) {
+    ) throws -> (snapshot: Snapshot?, needsReview: Bool, revision: Revision) {
         // Propagate I/O errors separately from invalid JSON. A temporary read
         // failure must not allow a blank store to replace existing masks.
-        let data = try readIfPresent(primary)
-        if let data, let snapshot = try? decode(data) {
-            // A valid primary normally leaves the backup unopened indefinitely.
-            // Upgrade its permissions too, without reading it or blocking a
-            // usable primary if the backup is inaccessible.
-            try? openIfPresent(backup)?.close()
-            return (snapshot, false)
+        guard let folder = try openFolder(for: primary) else {
+            return (nil, false, .fallback(primary: nil, backup: nil))
         }
-        if let saved = try readIfPresent(backup) { return (try? decode(saved), true) }
-        // Only two absent files mean first launch.
-        return (nil, data != nil)
+        defer { close(folder) }
+        let data = try readIfPresent(primary, in: folder)
+        if let data, let snapshot = try? decode(data) {
+            // Tighten permissions without making an inaccessible backup
+            // prevent loading a valid primary.
+            try? openIfPresent(backup, in: folder)?.close()
+            return (snapshot, false, .validated(SHA256.hash(data: data)))
+        }
+        let saved = try readIfPresent(backup, in: folder)
+        let revision = Revision.fallback(
+            primary: data.map { SHA256.hash(data: $0) },
+            backup: saved.map { SHA256.hash(data: $0) }
+        )
+        return (saved.flatMap { try? decode($0) }, data != nil || saved != nil, revision)
     }
 
-    private static func readIfPresent(_ url: URL) throws -> Data? {
-        guard let file = try openIfPresent(url) else { return nil }
+    private static func readIfPresent(_ url: URL, in folder: Int32) throws -> Data? {
+        guard let file = try openIfPresent(url, in: folder) else { return nil }
         defer { try? file.close() }
-        // Treat an empty file as a damaged snapshot requiring review.
         return try file.readToEnd() ?? Data()
     }
 
-    private static func openIfPresent(_ url: URL) throws -> FileHandle? {
-        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    private static func openIfPresent(_ url: URL, in folder: Int32) throws -> FileHandle? {
+        let descriptor = openat(folder, url.lastPathComponent, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else {
             if errno == ENOENT { return nil }
             throw CocoaError(.fileReadUnknown)

@@ -225,6 +225,15 @@ be recovered from a valid `Masks.json.backup`. Recovery blocks
 An unrecoverable snapshot starts with masking paused. An I/O failure on
 startup also blocks persistence until the app can be reopened with access.
 
+Before saving, BlurFollow takes a nonblocking advisory lock on the configuration
+directory. File operations use that directory directly and refuse a symbolic
+link in its place. Each writer checks the primary bytes against an in-memory
+digest and checks the backup too when opening a recovery snapshot. If another
+session has changed those bytes, reopen BlurFollow to load the newer settings.
+This prevents an old slider edit from restoring a deleted rule. A busy folder
+can be retried. The lock coordinates cooperating writers. The digest is local
+and does not authenticate imported files or prevent edits by other software.
+
 A successful individual deletion replaces the recovery snapshot with the
 remaining definitions. Removing the last item or using “Delete All Masks
 and Rules” writes empty lists and removes the recovery file. Exports and
