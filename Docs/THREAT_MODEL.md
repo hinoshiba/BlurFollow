@@ -212,12 +212,18 @@ late work repopulating either.
 ### Persistence and release boundary
 
 `MaskStore` atomically writes configuration JSON to Application Support (inside
-the container for a sandboxed build) and can retain a validated
-`Masks.json.backup` recovery snapshot. A corrupt primary restores only from a
-validated backup and prevents `Preview active` pending user review; an
-unrecoverable snapshot starts with masking paused. “Delete All Masks and Rules”
-writes empty saved-definition lists and removes the recovery copy. It never
-intentionally stores a captured frame or recognized string. A user-initiated
+the container for a sandboxed build). It stages new files with owner-only
+access and copies only the bytes that passed validation into the recovery
+snapshot. Missing or damaged primary data can be recovered from a valid
+`Masks.json.backup`. Recovery blocks `Preview active` pending user review.
+An unrecoverable snapshot starts with masking paused. An I/O failure on
+startup also blocks persistence until the app can be reopened with access.
+
+A successful individual deletion replaces the recovery snapshot with the
+remaining definitions. Removing the last item or using “Delete All Masks
+and Rules” writes empty lists and removes the recovery file. Exports and
+external backups remain under user control. The app never intentionally
+stores a captured frame or recognized string. A user-initiated
 export copies configuration, including Text Follow patterns, to a chosen file.
 
 Official source, GitHub CI, local Xcode signing, App Store Connect, and the

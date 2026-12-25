@@ -544,7 +544,7 @@ final class SharePreviewSessionTests: XCTestCase {
         )
     }
 
-    func testRuntimeRecoveryIssueImmediatelyDisablesRenderablePreview() throws {
+    func testInaccessibleSettingsAtLaunchRequireReviewBeforeAnyShare() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
         let blockingFile = directory.appendingPathComponent("not-a-directory")
@@ -562,7 +562,33 @@ final class SharePreviewSessionTests: XCTestCase {
             tracker: tracker,
             textFollow: textFollow
         )
+        XCTAssertNotNil(store.recoveryIssue)
+        XCTAssertFalse(store.canPersist)
+        XCTAssertTrue(session.savedDataNeedsReview)
+        XCTAssertTrue(session.frameIsCovered)
+        XCTAssertFalse(session.hasRenderablePreview)
+    }
+
+    func testRuntimeRecoveryIssueImmediatelyDisablesRenderablePreview() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
+        let blockingFile = directory.appendingPathComponent("not-a-directory")
+        let storageURL = blockingFile.appendingPathComponent("Masks.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let store = MaskStore(storageURL: storageURL)
+        let tracker = WindowTracker()
+        let textFollow = TextFollowCoordinator(store: store, tracker: tracker)
+        let session = SharePreviewSession(
+            store: store,
+            tracker: tracker,
+            textFollow: textFollow
+        )
         XCTAssertFalse(session.savedDataNeedsReview)
+        // The fault must begin after initialization to exercise the runtime transition.
+        try Data("block writes below this file".utf8).write(to: blockingFile)
 
         store.add(MaskRegion(
             name: "Triggers persistence failure",

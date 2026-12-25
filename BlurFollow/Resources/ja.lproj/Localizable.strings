@@ -210,7 +210,8 @@
 "Saved data needs review" = "保存データを確認してください";
 "Saved mask data could not be validated." = "保存済みマスクデータを検証できませんでした。";
 "Saved masks could not be recovered. Masks are paused; recreate and check them before sharing." = "保存済みマスクを復旧できませんでした。マスクを停止しています。共有前に作り直して確認してください。";
-"Saved masks were damaged. BlurFollow restored the last validated backup; review every mask before sharing." = "保存済みマスクが破損していたため、直前に検証できたバックアップを復元しました。共有前にすべてのマスクを確認してください。";
+"Saved masks are inaccessible. Changes are temporary. Restore file access and reopen BlurFollow before sharing." = "保存済みのマスクを読み込めません。変更は一時的です。保存先にアクセスできるようになったら、共有前にBlurFollowを開き直してください。";
+"BlurFollow restored saved masks from a validated backup. Review every mask before sharing." = "検証済みのバックアップからマスクを復元しました。共有前にすべてのマスクを確認してください。";
 "Scanning text" = "文字を認識中";
 "Screen Recording access was granted. Reopen BlurFollow to continue." = "画面収録へのアクセスが許可されました。続けるにはBlurFollowを再起動してください。";
 "Screen Recording access was not allowed. Enable it in System Settings, then reopen BlurFollow." = "画面収録へのアクセスは許可されませんでした。システム設定で許可し、BlurFollowを再起動してください。";
