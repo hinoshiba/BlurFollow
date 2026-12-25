@@ -3,6 +3,59 @@ import XCTest
 @testable import BlurFollow
 
 final class TextFollowCoordinatorTests: XCTestCase {
+    func testDesktopSourcesRequireBothEnabledRulesAndPickerConnections() throws {
+        let source = try XCTUnwrap(makeIdentity())
+        let first = makeRule(identity: source)
+        let second = makeRule(identity: source)
+        let saved = makeRule(identity: try XCTUnwrap(makeIdentity(windowID: 222)))
+        var disabled = makeRule(identity: source)
+        disabled.isEnabled = false
+        let input = [saved, second, disabled, first]
+        let connected = Set([disabled.id, first.id, second.id])
+        let sources = TextFollowPanelSources(rules: input) { connected.contains($0) }
+        XCTAssertEqual(sources.rules, [second, first])
+        XCTAssertEqual(sources.anchors, [first.id: first.windowAnchor, second.id: second.windowAnchor])
+        XCTAssertTrue(TextFollowPanelSources(rules: input) { _ in false }.rules.isEmpty)
+        XCTAssertTrue(TextFollowPanelSources(rules: [disabled]) { _ in true }.anchors.isEmpty)
+
+        var edited = first
+        edited.windowAnchor = saved.windowAnchor
+        edited.strength = 0.25
+        let changed = TextFollowPanelSources(rules: [edited]) { connected.contains($0) }
+        XCTAssertEqual(changed.rules, [edited])
+        XCTAssertEqual(changed.anchors, [first.id: saved.windowAnchor])
+    }
+
+    @MainActor
+    func testUnconnectedRulesLeaveDesktopIdleAndSharePreviewCovered() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MaskStore(storageURL: directory.appendingPathComponent("Masks.json"))
+        let coordinator = TextFollowCoordinator(store: store, tracker: WindowTracker())
+        let source = try XCTUnwrap(makeIdentity())
+        let rule = makeRule(identity: source)
+        store.masksEnabled = true
+        coordinator.start()
+        defer { coordinator.stop() }
+        XCTAssertFalse(coordinator.isPolling)
+        XCTAssertNotNil(store.addTextRule(rule, hasUnlimitedAccess: true))
+        XCTAssertFalse(coordinator.isPolling)
+        XCTAssertEqual(coordinator.state(for: rule.id), .reconnectRequired)
+        XCTAssertTrue(coordinator.sharePreviewSnapshot(for: source).requiresFullCover)
+        store.masksEnabled = false
+        XCTAssertEqual(coordinator.state(for: rule.id), .disabled)
+        XCTAssertTrue(coordinator.sharePreviewSnapshot(for: source).requiresFullCover)
+        coordinator.stop()
+        store.masksEnabled = true
+        coordinator.start()
+        coordinator.start()
+        XCTAssertFalse(coordinator.isPolling)
+        XCTAssertTrue(coordinator.sharePreviewSnapshot(for: source).requiresFullCover)
+        store.removeTextRule(id: rule.id)
+        XCTAssertFalse(coordinator.isPolling)
+        XCTAssertEqual(coordinator.sharePreviewSnapshot(for: source).relevantRuleCount, 0)
+    }
+
     func testTransientWindowUncertaintyDoesNotBecomePersistentOrRestartCapture() {
         XCTAssertTrue(TextFollowWindowRecoveryPolicy.allowsFallbackDuringUncertainty(
             after: nil
