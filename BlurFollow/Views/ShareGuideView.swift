@@ -164,7 +164,7 @@ struct ShareGuideView: View {
     private var textRulesNeedingAttention: Int {
         enabledTextRules.filter {
             let state = textFollow.state(for: $0.id)
-            return state != .following && state != .noMatches
+            return !state.isCompletedScan
         }.count
     }
     private var unavailableCount: Int {

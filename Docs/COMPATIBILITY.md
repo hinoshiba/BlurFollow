@@ -150,6 +150,11 @@ claim or document the exception and risk approval in the release record.
   opaque cover regardless of the strict safety preference; a completed scan with
   zero matches must select full cover with strict safety enabled and remain a
   renderable configuration with it disabled, without claiming OCR completeness;
+- move a matching text block across the source boundary at zero padding.
+  With only a one-pixel or smaller fragment visible, verify full desktop
+  and preview coverage in strict mode and a fragment mask in relaxed mode.
+  Add a regular match for the same rule and check that both placements
+  remain present. Repeat at a corner and with duplicate observations.
 - combine multiple connected rules and Window Pins for one source; every match
   from every completed rule must be composited once, and a blocked state in any
   one relevant enabled rule must cover the whole preview rather than silently

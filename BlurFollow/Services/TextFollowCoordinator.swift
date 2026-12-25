@@ -13,9 +13,14 @@ enum TextFollowRuntimeState: String, Equatable, Sendable {
     case connecting
     case scanning
     case following
+    case fragmentsOnly
     case noMatches
     case sourceUnavailable
     case failed
+
+    var isCompletedScan: Bool {
+        self == .following || self == .fragmentsOnly || self == .noMatches
+    }
 }
 
 enum TextFollowWindowAvailability: Equatable, Sendable {
@@ -67,9 +72,9 @@ enum TextFollowDesktopPlacementPolicy {
         case .following:
             // A completed state without geometry is torn; cover instead of disappearing.
             return completedMatches.isEmpty
-        case .noMatches:
-            // OCR returning zero matches cannot prove that the protected text is absent. Strict
-            // safety mode therefore stays fail-closed even for a coherent completed empty scan.
+        case .noMatches, .fragmentsOnly:
+            // Neither zero matches nor tiny fragments alone justify lifting
+            // the full cover in strict mode.
             return true
         case .disabled:
             return false
@@ -313,10 +318,11 @@ enum TextFollowSharePreviewResolver {
             }
 
             switch runtime.state {
-            case .following:
-                // `following` is only valid with at least one placement. Treat an inconsistent
-                // state/match pair as an in-flight update and keep the preview covered.
-                guard !runtime.normalizedRects.isEmpty else {
+            case .following, .fragmentsOnly:
+                // Tiny edge intersections used to count as zero matches.
+                // Preserve strict coverage and reject torn completed scans.
+                guard !runtime.normalizedRects.isEmpty,
+                      runtime.state != .fragmentsOnly || !safetyCoverEnabled else {
                     requiresFullCover = true
                     continue
                 }
@@ -818,10 +824,10 @@ final class TextFollowCoordinator: ObservableObject {
             // MainActor snapshot. Share Preview must never observe new time with old rectangles.
             performSharePreviewRevisionBatch {
                 for ruleID in sessionRuleIDs {
-                    let rects = matches[ruleID] ?? []
+                    let placements = matches[ruleID]
                     setCompletedFrameTime(event.frameTime, for: ruleID)
-                    setMatches(rects, for: ruleID)
-                    setState(rects.isEmpty ? .noMatches : .following, for: ruleID)
+                    setMatches(placements?.rects ?? [], for: ruleID)
+                    setState(placements?.state ?? .noMatches, for: ruleID)
                 }
             }
 
@@ -842,7 +848,7 @@ final class TextFollowCoordinator: ObservableObject {
     }
 
     private func receiveProvisional(
-        _ matches: [UUID: [UnitRect]],
+        _ matches: [UUID: TextFollowPlacements],
         event: TextFollowCaptureEvent
     ) -> Bool {
         if let acceptedEvent = acceptedEvents[event.sessionID],
@@ -867,7 +873,7 @@ final class TextFollowCoordinator: ObservableObject {
         let sessionRuleIDs = activeRuleIDs(forSessionID: event.sessionID)
         performSharePreviewRevisionBatch {
             for ruleID in sessionRuleIDs {
-                let rects = matches[ruleID] ?? []
+                let rects = matches[ruleID]?.rects ?? []
                 setMatches(TextFollowProvisionalGeometryPolicy.resolve(
                     retainedRects: normalizedMatches[ruleID] ?? [],
                     provisionalRects: rects
@@ -1037,7 +1043,7 @@ final class TextFollowCoordinator: ObservableObject {
             states[ruleID] = state
             changed = true
         }
-        if state != .following, state != .noMatches,
+        if !state.isCompletedScan,
            completedFrameTimes.removeValue(forKey: ruleID) != nil {
             changed = true
         }
@@ -1330,6 +1336,16 @@ enum TextFollowCaptureSurfaceAuthorityPolicy {
     }
 }
 
+struct TextFollowPlacements: Sendable {
+    let rects: [UnitRect]
+    let hasRegularMatch: Bool
+
+    var state: TextFollowRuntimeState {
+        if rects.isEmpty { return .noMatches }
+        return hasRegularMatch ? .following : .fragmentsOnly
+    }
+}
+
 enum TextFollowFrameGeometry {
     /// A full OCR frame shares one regex budget across every block and saved rule. When the budget
     /// is exhausted, recognition fails closed instead of publishing an incomplete empty match set.
@@ -1352,10 +1368,10 @@ enum TextFollowFrameGeometry {
         regexDeadline: UInt64 = TextPatternMatcher.deadline(
             afterNanoseconds: frameRegexExecutionLimitNanoseconds
         )
-    ) -> [UUID: [UnitRect]]? {
-        var result: [UUID: [UnitRect]] = [:]
+    ) -> [UUID: TextFollowPlacements]? {
+        var result: [UUID: TextFollowPlacements] = [:]
         result.reserveCapacity(specifications.count)
-        var placements: [PlacementKey: [UnitRect]] = [:]
+        var placements: [PlacementKey: TextFollowPlacements] = [:]
         for specification in specifications {
             let key = PlacementKey(input: specification.matcher.input, padding: specification.padding)
             if let previous = placements[key] {
@@ -1364,7 +1380,7 @@ enum TextFollowFrameGeometry {
                 result[specification.ruleID] = previous
                 continue
             }
-            guard let rects = matchingNormalizedRects(
+            guard let matched = matchingPlacements(
                 blocks: blocks,
                 matcher: specification.matcher,
                 imageSize: imageSize,
@@ -1372,15 +1388,15 @@ enum TextFollowFrameGeometry {
                 paddingPixels: CGFloat(specification.padding) * appearanceScale,
                 regexDeadlineUptimeNanoseconds: regexDeadline
             ) else { return nil }
-            if specifications.count > 1 { placements[key] = rects }
-            result[specification.ruleID] = rects
+            if specifications.count > 1 { placements[key] = matched }
+            result[specification.ruleID] = matched
         }
         return result
     }
 
     /// An unavailable result must keep the preview covered. A successful
     /// empty scan is reserved for a usable frame with no applicable matches.
-    static func matchingNormalizedRects(
+    static func matchingPlacements(
         blocks: [TextFollowRecognizedBlock],
         matcher: TextPatternMatcher,
         imageSize: CGSize,
@@ -1389,7 +1405,7 @@ enum TextFollowFrameGeometry {
         regexDeadlineUptimeNanoseconds: UInt64 = TextPatternMatcher.deadline(
             afterNanoseconds: TextPatternMatcher.defaultExecutionLimitNanoseconds
         )
-    ) -> [UnitRect]? {
+    ) -> TextFollowPlacements? {
         guard imageSize.width.isFinite, imageSize.height.isFinite,
               imageSize.width > 1, imageSize.height > 1,
               SharePreviewFrameGeometry.hasUsableBounds(contentPixelRect),
@@ -1397,6 +1413,7 @@ enum TextFollowFrameGeometry {
               paddingPixels.isFinite, paddingPixels >= 0 else { return nil }
 
         var accepted = BlockIndex()
+        var fragments: [CGRect] = []
         for block in blocks {
             // One observation is one user-visible text block. Several matching OCR candidates or
             // several regex hits inside that candidate still produce exactly one block rectangle.
@@ -1430,14 +1447,34 @@ enum TextFollowFrameGeometry {
             let expanded = imageRect.insetBy(dx: -paddingPixels, dy: -paddingPixels)
             guard SharePreviewFrameGeometry.hasUsableBounds(expanded) else { return nil }
             let clipped = expanded.intersection(contentPixelRect)
-            guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { continue }
+            guard !clipped.isEmpty else { continue }
+            if clipped.width <= 1 || clipped.height <= 1 {
+                // A matched glyph can straddle the capture boundary. A
+                // positive intersection still needs a renderable mask.
+                // Ignore mere contact and padding without visible text.
+                guard !imageRect.intersection(contentPixelRect).isEmpty else { continue }
+                let fragment = clipped.insetBy(
+                    dx: clipped.width <= 1 ? -2 : 0,
+                    dy: clipped.height <= 1 ? -2 : 0
+                ).intersection(contentPixelRect)
+                guard fragment.width > 1, fragment.height > 1 else { return nil }
+                fragments.append(fragment)
+                continue
+            }
 
             // Vision can occasionally return the same observation twice. Only essentially
             // identical geometry is removed; separate, overlapping text blocks remain separate.
             accepted.insert(clipped)
         }
 
-        return accepted.rects.map { UnitRect(rect: $0, in: contentPixelRect) }
+        // A fragment should never displace a normal block during duplicate
+        // removal, or turn a previously empty strict scan into partial coverage.
+        let hasRegularMatch = !accepted.rects.isEmpty
+        for fragment in fragments { accepted.insert(fragment) }
+        return TextFollowPlacements(
+            rects: accepted.rects.map { UnitRect(rect: $0, in: contentPixelRect) },
+            hasRegularMatch: hasRegularMatch
+        )
     }
 
     /// Preserve the first occurrence and input order. A half-pixel match
@@ -2502,10 +2539,10 @@ private struct TextFollowCaptureEvent: Sendable {
         /// Continuous pixel churn prevented a current-frame OCR completion. This is ordered like a
         /// scanning event so the same frame may still recover with an authoritative result.
         case failClosed(ruleIDs: [UUID])
-        case matches([UUID: [UnitRect]])
+        case matches([UUID: TextFollowPlacements])
         /// Successful OCR for a frame superseded by newer pixels. This may update only the last
         /// desktop geometry while state remains scanning; Share Preview must stay fail-closed.
-        case provisionalMatches([UUID: [UnitRect]])
+        case provisionalMatches([UUID: TextFollowPlacements])
         case cleared(ruleIDs: [UUID], reason: TextFollowCaptureClearReason)
     }
 
@@ -2606,7 +2643,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
     }
 
     private enum RecognitionOutcome {
-        case success([UUID: [UnitRect]])
+        case success([UUID: TextFollowPlacements])
         case supersededBeforePerform
         case failed
         /// The watchdog already completed this logical turn. A physical Vision worker returning

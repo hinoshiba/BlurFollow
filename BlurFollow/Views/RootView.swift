@@ -371,7 +371,7 @@ struct RootView: View {
         let masksReady = enabledMasks.allSatisfy { store.trackingStates[$0.id] == .positionKnown }
         let rulesReady = enabledRules.allSatisfy {
             let state = textFollow.state(for: $0.id)
-            return state == .following || state == .noMatches
+            return state.isCompletedScan
         }
         return masksReady && rulesReady
             ? String(localized: "Masks and text scan active")
