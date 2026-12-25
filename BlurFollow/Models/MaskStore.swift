@@ -32,7 +32,7 @@ final class MaskStore: ObservableObject {
     private var eraseBackupOnNextPersist = false
     private var isApplyingLiveCollectionUpdate = false
     private var isPerformingBatchMutation = false
-    private var hasPendingPersistence = false
+    private var persistenceDeadline: ContinuousClock.Instant?
     private var pendingPersistenceTask: Task<Void, Never>?
     private var terminationCancellable: AnyCancellable?
 
@@ -195,9 +195,9 @@ final class MaskStore: ObservableObject {
     }
 
     func updateTextRuleLive(_ rule: TextFollowRule) {
-        guard (try? Self.validate(rule)) != nil,
-              let index = textRules.firstIndex(where: { $0.id == rule.id }),
-              textRules[index] != rule else { return }
+        guard let index = textRules.firstIndex(where: { $0.id == rule.id }),
+              textRules[index] != rule,
+              (try? Self.validate(rule, previous: textRules[index])) != nil else { return }
         isApplyingLiveCollectionUpdate = true
         textRules[index] = rule
         isApplyingLiveCollectionUpdate = false
@@ -219,7 +219,7 @@ final class MaskStore: ObservableObject {
     /// Writes the newest live value now. Immediate mutations also call this path implicitly, so a
     /// toggle or delete can never persist an older snapshot while a Strength edit is pending.
     func flushPersistence() {
-        guard hasPendingPersistence else { return }
+        guard persistenceDeadline != nil else { return }
         persistIfNeeded()
     }
 
@@ -274,12 +274,25 @@ final class MaskStore: ObservableObject {
     }
 
     private func schedulePersistence() {
-        hasPendingPersistence = true
-        pendingPersistenceTask?.cancel()
+        let clock = ContinuousClock()
+        persistenceDeadline = clock.now.advanced(by: .milliseconds(250))
+        guard pendingPersistenceTask == nil else { return }
+
+        // Continuous edits only move the deadline. Keep a single sleeper and
+        // recheck the latest deadline on the main actor before writing.
         pendingPersistenceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            self?.flushPersistence()
+            while let deadline = self?.persistenceDeadline {
+                do {
+                    try await clock.sleep(until: deadline)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                if self?.persistenceDeadline == deadline {
+                    self?.flushPersistence()
+                    return
+                }
+            }
         }
     }
 
@@ -299,7 +312,7 @@ final class MaskStore: ObservableObject {
     private func persistIfNeeded() {
         pendingPersistenceTask?.cancel()
         pendingPersistenceTask = nil
-        hasPendingPersistence = false
+        persistenceDeadline = nil
         guard canPersist else { return }
         do {
             let fileManager = FileManager.default
@@ -374,7 +387,7 @@ final class MaskStore: ObservableObject {
         }
     }
 
-    private static func validate(_ rule: TextFollowRule) throws {
+    private static func validate(_ rule: TextFollowRule, previous: TextFollowRule? = nil) throws {
         let values = [
             rule.strength,
             rule.granularity,
@@ -386,11 +399,17 @@ final class MaskStore: ObservableObject {
               (0...1).contains(rule.granularity),
               (0...40).contains(rule.cornerRadius),
               (0...TextFollowRule.maximumPadding).contains(rule.padding),
-              rule.createdAt.timeIntervalSinceReferenceDate.isFinite,
-              (try? TextPatternMatcher(rule: rule)) != nil else {
+              rule.createdAt.timeIntervalSinceReferenceDate.isFinite else {
             throw SnapshotError.invalidMask
         }
         try validate(rule.windowAnchor)
+
+        // A visual edit can reuse the stored rule's pattern validation. Use
+        // byte equality because length limits and regex syntax concern the
+        // actual input. New, restored and exported rules always validate fully.
+        if let previous, previous.matchMode == rule.matchMode,
+           previous.pattern.utf8.elementsEqual(rule.pattern.utf8) { return }
+        guard (try? TextPatternMatcher(rule: rule)) != nil else { throw SnapshotError.invalidMask }
     }
 
     private static func validate(_ anchor: WindowAnchor) throws {
