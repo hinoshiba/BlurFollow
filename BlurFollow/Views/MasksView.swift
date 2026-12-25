@@ -114,25 +114,10 @@ private struct MaskEditorCard: View {
         )
     }
 
-    private var strengthBinding: Binding<Double> {
+    private func liveBinding(_ keyPath: WritableKeyPath<MaskRegion, Double>) -> Binding<Double> {
         Binding(
-            get: { store.regions.first(where: { $0.id == region.id })?.strength ?? region.strength },
-            set: { newValue in
-                guard var current = store.regions.first(where: { $0.id == region.id }) else { return }
-                current.strength = newValue
-                store.updateLive(current)
-            }
-        )
-    }
-
-    private var granularityBinding: Binding<Double> {
-        Binding(
-            get: { store.regions.first(where: { $0.id == region.id })?.granularity ?? region.granularity },
-            set: { newValue in
-                guard var current = store.regions.first(where: { $0.id == region.id }) else { return }
-                current.granularity = newValue
-                store.updateLive(current)
-            }
+            get: { liveRegion[keyPath: keyPath] },
+            set: { store.updateLive(keyPath, for: region.id, to: $0) }
         )
     }
 
@@ -197,7 +182,7 @@ private struct MaskEditorCard: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Slider(
-                                value: strengthBinding,
+                                value: liveBinding(\.strength),
                                 in: 0.2...1,
                                 onEditingChanged: { isEditing in
                                     if !isEditing { store.flushPersistence() }
@@ -224,7 +209,7 @@ private struct MaskEditorCard: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Slider(
-                                value: granularityBinding,
+                                value: liveBinding(\.granularity),
                                 in: 0...1,
                                 onEditingChanged: { isEditing in
                                     if !isEditing { store.flushPersistence() }
@@ -618,11 +603,7 @@ private struct TextFollowRuleEditorCard: View {
     private func liveBinding(_ keyPath: WritableKeyPath<TextFollowRule, Double>) -> Binding<Double> {
         Binding(
             get: { liveRule[keyPath: keyPath] },
-            set: { newValue in
-                guard var current = store.textRules.first(where: { $0.id == rule.id }) else { return }
-                current[keyPath: keyPath] = newValue
-                store.updateTextRuleLive(current)
-            }
+            set: { store.updateTextRuleLive(keyPath, for: rule.id, to: $0) }
         )
     }
 
