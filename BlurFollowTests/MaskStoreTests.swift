@@ -535,6 +535,35 @@ final class MaskStoreTests: XCTestCase {
         XCTAssertNil(store.recoveryIssue)
     }
 
+    func testEquivalentUnicodeSpellingsStillUpdateRegexBytesOnDisk() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Masks.json")
+        let store = MaskStore(storageURL: url)
+        let combined = "が"
+        let decomposed = "か\u{3099}"
+        XCTAssertEqual(combined, decomposed)
+
+        var rule = try XCTUnwrap(store.addTextRule(
+            makeTextRule(index: 0, mode: .regex, pattern: combined),
+            hasUnlimitedAccess: true
+        ))
+        rule.pattern = decomposed
+        store.updateTextRuleLive(rule)
+        XCTAssertEqual(Array(try XCTUnwrap(store.textRules.first).pattern.utf8), Array(decomposed.utf8))
+        store.flushPersistence()
+        let restored = try XCTUnwrap(MaskStore(storageURL: url).textRules.first)
+        XCTAssertEqual(Array(restored.pattern.utf8), Array(decomposed.utf8))
+        XCTAssertTrue(try restored.makeMatcher().matches(decomposed))
+        XCTAssertFalse(try restored.makeMatcher().matches(combined))
+
+        rule.pattern = combined
+        store.updateTextRule(rule)
+        XCTAssertEqual(Array(try XCTUnwrap(MaskStore(storageURL: url).textRules.first).pattern.utf8),
+                       Array(combined.utf8))
+    }
+
     func testLiveTextRuleUpdatePublishesNewestValueAndCoalescesPersistence() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("BlurFollowTests-\(UUID().uuidString)", isDirectory: true)
