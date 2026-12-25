@@ -3,6 +3,11 @@ description: Suggest a focused masking or workflow improvement.
 title: "[Feature]: "
 labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. [Report security or privacy problems privately](https://github.com/hinoshiba/BlurFollow/security/policy).
+        Use synthetic examples. Omit real window titles, sensitive screenshots and private information.
   - type: textarea
     id: problem
     attributes:
