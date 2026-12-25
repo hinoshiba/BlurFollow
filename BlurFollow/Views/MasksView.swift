@@ -740,7 +740,7 @@ extension TextFollowRuntimeState {
         case .reconnectRequired: return String(localized: "Reconnect required")
         case .connecting: return String(localized: "Connecting")
         case .scanning: return String(localized: "Scanning text")
-        case .following: return String(localized: "Following text")
+        case .following, .fragmentsOnly: return String(localized: "Following text")
         case .noMatches: return String(localized: "No matches")
         case .sourceUnavailable: return String(localized: "Source unavailable")
         case .failed: return String(localized: "Text recognition failed")
@@ -749,7 +749,7 @@ extension TextFollowRuntimeState {
 
     var trackingState: TrackingState {
         switch self {
-        case .following, .noMatches:
+        case .following, .fragmentsOnly, .noMatches:
             return .positionKnown
         case .connecting, .scanning:
             return .reconnecting

@@ -92,7 +92,7 @@ struct DashboardView: View {
         let maskStates = enabledMasks.map { store.trackingStates[$0.id] }
         let ruleStates = enabledRules.map { textFollow.state(for: $0.id) }
         let masksReady = maskStates.allSatisfy { $0 == .positionKnown }
-        let rulesReady = ruleStates.allSatisfy { $0 == .following || $0 == .noMatches }
+        let rulesReady = ruleStates.allSatisfy(\.isCompletedScan)
         if masksReady && rulesReady {
             return (String(localized: "Masks and text scan active"), .positionKnown)
         }

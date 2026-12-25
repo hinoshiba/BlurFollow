@@ -169,6 +169,15 @@ string. The default strict safety preference keeps that result fully covered;
 when the preference is disabled, it may display the current source frame without
 a dynamic Mosaic.
 
+A positive visible intersection can be a fraction of a pixel. When even
+the padded intersection is at most one pixel on either axis, expand the
+affected axis within the capture before compositing. Keep normal matches
+and these fragments together. If a rule has only fragments, strict mode
+keeps both the desktop and Share Preview fully covered. With strict mode
+disabled, use the fragment placements and the same frame-time checks as
+for other matches. A mask that cannot be rendered safely on the output
+surface still blocks the preview.
+
 If any relevant enabled Text Follow rule is unconnected/reconnect-required,
 connecting, scanning, source-unavailable, failed, missing its runtime, stale for
 a plausible same source, or inconsistent with its rectangle set, Share Preview
