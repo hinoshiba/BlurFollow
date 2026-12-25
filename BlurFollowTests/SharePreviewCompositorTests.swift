@@ -185,6 +185,61 @@ final class SharePreviewCompositorTests: XCTestCase {
         )
     }
 
+    func testCaptureAndCompositingRejectReversedBoundsBeforeStandardization() {
+        let extent = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let source = CIImage(color: .white).cropped(to: extent)
+        let region = MaskRegion(name: "block", mode: .window,
+                                normalizedRect: UnitRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8),
+                                style: .redact)
+        for reversed in [
+            CGRect(x: 100, y: 0, width: -100, height: 80),
+            CGRect(x: 0, y: 80, width: 100, height: -80)
+        ] {
+            XCTAssertNil(SharePreviewFrameGeometry.contentPixelRect(
+                contentRectInPoints: reversed, scaleFactor: 1, extent: extent
+            ))
+            XCTAssertNil(SharePreviewFrameGeometry.contentPixelRect(
+                contentRectInPoints: extent, scaleFactor: 1, extent: reversed
+            ))
+            XCTAssertNil(SharePreviewCompositor.applyingValidated(
+                regions: [region], to: source, contentRect: reversed
+            ))
+        }
+    }
+
+    func testCaptureGeometryRejectsNonFiniteAndUnrepresentableBounds() {
+        let extent = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let huge = CGFloat.greatestFiniteMagnitude
+        for invalid in [
+            .null, .infinite, .zero,
+            CGRect(x: CGFloat.nan, y: 0, width: 10, height: 10),
+            CGRect(x: huge, y: 0, width: huge, height: 10),
+            CGRect(x: 0, y: huge, width: 10, height: 10),
+            CGRect(x: 0, y: 0, width: huge / 2, height: 10)
+        ] {
+            XCTAssertNil(SharePreviewFrameGeometry.contentPixelRect(
+                contentRectInPoints: invalid, scaleFactor: 4, extent: extent
+            ))
+        }
+        for scale: CGFloat in [.nan, .infinity, 0.99, 4.01] {
+            XCTAssertNil(SharePreviewFrameGeometry.contentPixelRect(
+                contentRectInPoints: extent, scaleFactor: scale, extent: extent
+            ))
+        }
+    }
+
+    func testCaptureGeometryPreservesRoundingAndClippingToleranceWithOffsetExtent() {
+        let extent = CGRect(x: -40, y: 15, width: 200, height: 80)
+        XCTAssertEqual(SharePreviewFrameGeometry.contentPixelRect(
+            contentRectInPoints: CGRect(x: -0.5, y: 0.125, width: 100, height: 39.75),
+            scaleFactor: 2, extent: extent
+        ), CGRect(x: -40, y: 15, width: 199, height: 80))
+        XCTAssertNil(SharePreviewFrameGeometry.contentPixelRect(
+            contentRectInPoints: CGRect(x: -0.51, y: 0, width: 100, height: 40),
+            scaleFactor: 2, extent: extent
+        ))
+    }
+
     func testValidatedCompositorRejectsSubpixelMask() {
         let extent = CGRect(x: 0, y: 0, width: 100, height: 100)
         let source = CIImage(color: .red).cropped(to: extent)

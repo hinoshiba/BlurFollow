@@ -1330,7 +1330,8 @@ enum TextFollowFrameGeometry {
     ) -> [UnitRect]? {
         guard imageSize.width.isFinite, imageSize.height.isFinite,
               imageSize.width > 1, imageSize.height > 1,
-              isUsable(contentPixelRect), contentPixelRect.width > 1, contentPixelRect.height > 1,
+              SharePreviewFrameGeometry.hasUsableBounds(contentPixelRect),
+              contentPixelRect.width > 1, contentPixelRect.height > 1,
               paddingPixels.isFinite, paddingPixels >= 0 else { return nil }
 
         var accepted = BlockIndex()
@@ -1356,7 +1357,7 @@ enum TextFollowFrameGeometry {
             let box = block.normalizedBoundingBox
             // If we cannot locate a match, publishing just the other blocks
             // would leave the missing text exposed.
-            guard isUsable(box) else { return nil }
+            guard SharePreviewFrameGeometry.hasUsableBounds(box) else { return nil }
 
             let imageRect = CGRect(
                 x: box.minX * imageSize.width,
@@ -1365,7 +1366,7 @@ enum TextFollowFrameGeometry {
                 height: box.height * imageSize.height
             )
             let expanded = imageRect.insetBy(dx: -paddingPixels, dy: -paddingPixels)
-            guard isUsable(expanded) else { return nil }
+            guard SharePreviewFrameGeometry.hasUsableBounds(expanded) else { return nil }
             let clipped = expanded.intersection(contentPixelRect)
             guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { continue }
 
@@ -1375,14 +1376,6 @@ enum TextFollowFrameGeometry {
         }
 
         return accepted.rects.map { UnitRect(rect: $0, in: contentPixelRect) }
-    }
-
-    private static func isUsable(_ rect: CGRect) -> Bool {
-        // CGRect.width and height standardize negative sizes. Check the raw
-        // values as well as the far edges after scaling and padding.
-        rect.size.width > 0 && rect.size.height > 0 &&
-            (rect.origin.x + rect.size.width).isFinite &&
-            (rect.origin.y + rect.size.height).isFinite && !rect.isInfinite
     }
 
     /// Preserve the first occurrence and input order. A half-pixel match
@@ -1466,8 +1459,7 @@ enum TextFollowDirtyFramePolicy {
         contentPixelRect: CGRect
     ) -> Assessment {
         let unknown = Assessment(hasAnyChange: true, isUnclassified: true)
-        guard isValid(contentPixelRect),
-              contentPixelRect.width > 0, contentPixelRect.height > 0,
+        guard SharePreviewFrameGeometry.hasUsableBounds(contentPixelRect),
               (contentPixelRect.width * contentPixelRect.height).isFinite,
               let dirtyRects, dirtyRects.count <= maximumDirtyRectCount else { return unknown }
 
@@ -1485,7 +1477,7 @@ enum TextFollowDirtyFramePolicy {
 
     private static func isValid(_ rect: CGRect) -> Bool {
         // CGRect.width and .height silently standardize negative dimensions.
-        rect.size.width >= 0 && rect.size.height >= 0
+        rect.size.width >= 0 && rect.size.height >= 0 && !rect.isInfinite
             && rect.origin.x.isFinite && rect.origin.y.isFinite
             && rect.maxX.isFinite && rect.maxY.isFinite
     }
@@ -1535,20 +1527,25 @@ struct TextFollowPixelFingerprint: Equatable, Sendable {
         contentPixelRect: CGRect
     ) -> TextFollowPixelFingerprint? {
         guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
-            return nil
-        }
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+              SharePreviewFrameGeometry.hasUsableBounds(contentPixelRect),
+              let left = Int(exactly: contentPixelRect.minX.rounded(.down)),
+              let top = Int(exactly: contentPixelRect.minY.rounded(.down)),
+              let right = Int(exactly: contentPixelRect.maxX.rounded(.up)),
+              let bottom = Int(exactly: contentPixelRect.maxY.rounded(.up)) else { return nil }
 
         let pixelWidth = CVPixelBufferGetWidth(pixelBuffer)
         let pixelHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let minX = max(0, left)
+        let minY = max(0, top)
+        let maxX = min(pixelWidth, right)
+        let maxY = min(pixelHeight, bottom)
+        guard maxX > minX, maxY > minY,
+              CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let minX = max(0, Int(contentPixelRect.minX.rounded(.down)))
-        let minY = max(0, Int(contentPixelRect.minY.rounded(.down)))
-        let maxX = min(pixelWidth, Int(contentPixelRect.maxX.rounded(.up)))
-        let maxY = min(pixelHeight, Int(contentPixelRect.maxY.rounded(.up)))
-        guard maxX > minX, maxY > minY, bytesPerRow >= pixelWidth * 4 else { return nil }
+        guard bytesPerRow > 0, bytesPerRow / 4 >= pixelWidth,
+              pixelHeight <= Int.max / bytesPerRow,
+              let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
 
         let width = maxX - minX
         let height = maxY - minY

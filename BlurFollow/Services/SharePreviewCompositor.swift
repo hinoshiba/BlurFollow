@@ -50,9 +50,11 @@ enum SharePreviewCompositor {
         appearanceScale: CGFloat, requireAll: Bool
     ) -> CIImage? {
         let extent = source.extent
+        guard SharePreviewFrameGeometry.hasUsableBounds(contentRect),
+              SharePreviewFrameGeometry.hasUsableBounds(extent),
+              appearanceScale.isFinite, appearanceScale > 0 else { return nil }
         let container = contentRect.intersection(extent)
-        guard appearanceScale.isFinite, appearanceScale > 0,
-              container.width > 1, container.height > 1 else { return nil }
+        guard container.width > 1, container.height > 1 else { return nil }
         var result = source
         for region in masks.ordered {
             let maskRect = region.normalizedRect.rect(in: container).intersection(container)
@@ -284,6 +286,15 @@ enum SharePreviewCompositor {
 }
 
 enum SharePreviewFrameGeometry {
+    /// CGRect's width and height accessors standardize reversed dimensions.
+    /// Check the raw sizes and both far edges before clipping or scaling.
+    static func hasUsableBounds(_ rect: CGRect) -> Bool {
+        guard rect.size.width > 0, rect.size.height > 0, !rect.isInfinite else { return false }
+        let right = rect.origin.x + rect.size.width
+        let top = rect.origin.y + rect.size.height
+        return right.isFinite && top.isFinite && right > rect.origin.x && top > rect.origin.y
+    }
+
     /// Converts point-sized mask appearance values into the stream's output pixels.
     static func appearanceScale(
         scaleFactor: CGFloat,
@@ -303,15 +314,8 @@ enum SharePreviewFrameGeometry {
         scaleFactor: CGFloat,
         extent: CGRect
     ) -> CGRect? {
-        let values = [
-            contentRectInPoints.minX, contentRectInPoints.minY,
-            contentRectInPoints.width, contentRectInPoints.height,
-            scaleFactor, extent.minX, extent.minY, extent.width, extent.height
-        ]
-        guard values.allSatisfy(\.isFinite),
-              scaleFactor >= 1, scaleFactor <= 4,
-              contentRectInPoints.width > 0, contentRectInPoints.height > 0,
-              extent.width > 0, extent.height > 0 else { return nil }
+        guard hasUsableBounds(contentRectInPoints), hasUsableBounds(extent),
+              (1...4).contains(scaleFactor) else { return nil }
 
         let pixelRect = CGRect(
             x: extent.minX + contentRectInPoints.minX * scaleFactor,
@@ -319,12 +323,13 @@ enum SharePreviewFrameGeometry {
             width: contentRectInPoints.width * scaleFactor,
             height: contentRectInPoints.height * scaleFactor
         )
+        guard hasUsableBounds(pixelRect) else { return nil }
         let clipped = pixelRect.intersection(extent)
         guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { return nil }
 
         let originalArea = pixelRect.width * pixelRect.height
         let retainedArea = clipped.width * clipped.height
-        guard originalArea > 0, retainedArea / originalArea >= 0.995 else { return nil }
+        guard originalArea.isFinite, originalArea > 0, retainedArea / originalArea >= 0.995 else { return nil }
         return clipped.integral
     }
 }
