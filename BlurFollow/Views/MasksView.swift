@@ -379,16 +379,14 @@ private struct TextFollowRuleEditorCard: View {
     @EnvironmentObject private var textFollow: TextFollowCoordinator
     @State private var reconnectMessage: String?
     @State private var nameDraft: String
-    @State private var matchModeDraft: TextMatchMode
-    @State private var patternDraft: String
+    @State private var matchDraft: TextMatchInput
 
     let rule: TextFollowRule
 
     init(rule: TextFollowRule) {
         self.rule = rule
         _nameDraft = State(initialValue: rule.name)
-        _matchModeDraft = State(initialValue: rule.matchMode)
-        _patternDraft = State(initialValue: rule.pattern)
+        _matchDraft = State(initialValue: rule.matchInput)
     }
 
     var body: some View {
@@ -438,7 +436,7 @@ private struct TextFollowRuleEditorCard: View {
                         Text("Match Mode")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        Picker("Match Mode", selection: $matchModeDraft) {
+                        Picker("Match Mode", selection: $matchDraft.mode) {
                             ForEach(TextMatchMode.allCases) { mode in
                                 Text(modeTitle(mode)).tag(mode)
                             }
@@ -451,7 +449,7 @@ private struct TextFollowRuleEditorCard: View {
                         Text("Text Pattern")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        TextField("Text Pattern", text: $patternDraft)
+                        TextField("Text Pattern", text: $matchDraft.pattern)
                             .textFieldStyle(.roundedBorder)
                             .font(.body.monospaced())
                             .onSubmit(commitPatternIfValid)
@@ -654,19 +652,21 @@ private struct TextFollowRuleEditorCard: View {
     private func commitPatternIfValid() {
         guard validationMessage == nil,
               var current = store.textRules.first(where: { $0.id == rule.id }),
-              current.matchMode != matchModeDraft || current.pattern != patternDraft else { return }
-        current.matchMode = matchModeDraft
-        current.pattern = patternDraft
+              current.matchInput != matchDraft else { return }
+        current.matchMode = matchDraft.mode
+        current.pattern = matchDraft.pattern
         store.updateTextRule(current)
     }
 
     private var hasUnappliedPatternChanges: Bool {
-        liveRule.matchMode != matchModeDraft || liveRule.pattern != patternDraft
+        liveRule.matchInput != matchDraft
     }
 
     private var validationMessage: String? {
+        // The store already validated the active pattern on load or edit.
+        guard hasUnappliedPatternChanges else { return nil }
         do {
-            _ = try TextPatternMatcher(mode: matchModeDraft, pattern: patternDraft)
+            _ = try TextPatternMatcher(mode: matchDraft.mode, pattern: matchDraft.pattern)
             return nil
         } catch let error as TextPatternMatcher.ValidationError {
             switch error {

@@ -9,6 +9,18 @@ enum TextMatchMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+/// Pattern edits, validation and OCR configuration use the exact input.
+/// Swift String equality considers canonical Unicode spellings equivalent,
+/// but ICU regular expressions can distinguish their code points.
+struct TextMatchInput: Equatable, Sendable {
+    var mode: TextMatchMode
+    var pattern: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.mode == rhs.mode && lhs.pattern.utf8.elementsEqual(rhs.pattern.utf8)
+    }
+}
+
 /// A saved text-following definition. One rule consumes one plan slot even when it matches many
 /// text blocks in the current window; every matching block is rendered by the runtime pipeline.
 struct TextFollowRule: Codable, Identifiable, Hashable, Sendable {
@@ -60,6 +72,10 @@ struct TextFollowRule: Codable, Identifiable, Hashable, Sendable {
         self.createdAt = createdAt
     }
 
+    var matchInput: TextMatchInput {
+        TextMatchInput(mode: matchMode, pattern: pattern)
+    }
+
     func makeMatcher() throws -> TextPatternMatcher {
         try TextPatternMatcher(mode: matchMode, pattern: pattern)
     }
@@ -68,7 +84,7 @@ struct TextFollowRule: Codable, Identifiable, Hashable, Sendable {
 /// A Foundation-only matcher suitable for unit tests and for both UI preview and OCR pipelines.
 /// Matching is case-sensitive and does not trim OCR text. Contains and regex modes search the
 /// whole block; regex callers can use anchors when they need a full-block match.
-struct TextPatternMatcher {
+struct TextPatternMatcher: Sendable {
     enum MatchResult: Equatable {
         case matched
         case notMatched
@@ -85,8 +101,9 @@ struct TextPatternMatcher {
     /// the complete frame so several blocks or rules cannot multiply this allowance.
     static let defaultExecutionLimitNanoseconds: UInt64 = 10_000_000
 
-    let mode: TextMatchMode
-    let pattern: String
+    let input: TextMatchInput
+    var mode: TextMatchMode { input.mode }
+    var pattern: String { input.pattern }
     private let regularExpression: NSRegularExpression?
 
     init(mode: TextMatchMode, pattern: String) throws {
@@ -106,8 +123,7 @@ struct TextPatternMatcher {
             regularExpression = nil
         }
 
-        self.mode = mode
-        self.pattern = pattern
+        input = TextMatchInput(mode: mode, pattern: pattern)
         self.regularExpression = regularExpression
     }
 

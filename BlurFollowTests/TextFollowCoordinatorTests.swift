@@ -443,6 +443,54 @@ final class TextFollowCoordinatorTests: XCTestCase {
         XCTAssertEqual(rects[1].x, 0.55, accuracy: 0.000_001)
     }
 
+    func testRecognitionTracksPatternBytesAndIgnoresVisualOnlyEdits() throws {
+        var rule = makeRule(identity: try XCTUnwrap(makeIdentity()))
+        rule.matchMode = .regex
+        rule.pattern = "が"
+        let original = try TextFollowProcessingSpecification(rule: rule)
+        rule.strength = 0.25
+        rule.borderEnabled.toggle()
+        rule.cornerRadius += 1
+        let visual = try TextFollowProcessingSpecification(rule: rule, reusing: original)
+        XCTAssertEqual(visual, original)
+
+        rule.pattern = "か\u{3099}"
+        XCTAssertEqual(original.matcher.pattern, rule.pattern)
+        XCTAssertNotEqual(original.matcher.input, rule.matchInput)
+        let changed = try TextFollowProcessingSpecification(rule: rule, reusing: visual)
+        XCTAssertNotEqual(changed, original)
+        XCTAssertEqual(changed.matcher.input, rule.matchInput)
+        XCTAssertEqual(changed.matcher.matchResult(rule.pattern, deadlineUptimeNanoseconds: .max), .matched)
+        XCTAssertEqual(original.matcher.matchResult(rule.pattern, deadlineUptimeNanoseconds: .max), .notMatched)
+
+        rule.matchMode = .exact
+        let literal = try TextFollowProcessingSpecification(rule: rule, reusing: changed)
+        XCTAssertNotEqual(literal, changed)
+        XCTAssertTrue(literal.matcher.matches("が"))
+
+        rule.padding += 2
+        let padded = try TextFollowProcessingSpecification(rule: rule, reusing: literal)
+        XCTAssertNotEqual(padded, literal)
+        rule.windowAnchor.windowID += 1
+        let moved = try TextFollowProcessingSpecification(rule: rule, reusing: padded)
+        XCTAssertNotEqual(moved, padded)
+        rule.id = UUID()
+        XCTAssertNotEqual(try TextFollowProcessingSpecification(rule: rule, reusing: moved), moved)
+    }
+
+    func testPatternReuseCannotBypassByteLengthOrRegexValidation() throws {
+        var rule = makeRule(identity: try XCTUnwrap(makeIdentity()))
+        rule.matchMode = .regex
+        let count = TextFollowRule.maximumPatternLength / 6 + 1
+        rule.pattern = String(repeating: "が", count: count)
+        let original = try TextFollowProcessingSpecification(rule: rule)
+        rule.pattern = String(repeating: "か\u{3099}", count: count)
+        XCTAssertEqual(rule.pattern, original.matcher.pattern)
+        XCTAssertThrowsError(try TextFollowProcessingSpecification(rule: rule, reusing: original))
+        rule.pattern = "["
+        XCTAssertThrowsError(try TextFollowProcessingSpecification(rule: rule, reusing: original))
+    }
+
     func testSeveralRegexHitsAndCandidatesInOneObservationProduceOneRectangle() throws {
         let matcher = try TextPatternMatcher(mode: .regex, pattern: #"token-\d+"#)
         let block = TextFollowRecognizedBlock(

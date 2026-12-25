@@ -367,7 +367,7 @@ enum TextFollowSharePreviewResolver {
 
     private static func ruleOrder(_ lhs: TextFollowRule, _ rhs: TextFollowRule) -> Bool {
         if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-        return lhs.id.uuidString < rhs.id.uuidString
+        return lhs.id < rhs.id
     }
 
     private enum Relevance {
@@ -451,7 +451,7 @@ final class TextFollowCoordinator: ObservableObject {
     /// Each saved rule owns at most one WindowServer overlay surface. Its match views are pooled
     /// only up to the current OCR occurrence count inside the full source-window panel.
     private var panels: [UUID: TextFollowOverlayPanel] = [:]
-    private var detectionSignatures: [UUID: TextFollowDetectionSignature] = [:]
+    private var activeSpecifications: [UUID: TextFollowProcessingSpecification] = [:]
     private var windowAvailability: [UUID: TextFollowWindowAvailability] = [:]
     private var lastTrackedWindowFrames: [UUID: CGRect] = [:]
     private var acceptedEvents: [UUID: TextFollowEventCursor] = [:]
@@ -562,7 +562,7 @@ final class TextFollowCoordinator: ObservableObject {
     func disconnect(ruleID: UUID) {
         let oldKey = connections.removeValue(forKey: ruleID)
         tracker.unbind(regionID: ruleID)
-        detectionSignatures[ruleID] = nil
+        activeSpecifications[ruleID] = nil
         windowAvailability[ruleID] = nil
         lastTrackedWindowFrames[ruleID] = nil
         if store.textRules.contains(where: { $0.id == ruleID }) {
@@ -644,15 +644,14 @@ final class TextFollowCoordinator: ObservableObject {
         currentMasksEnabled = masksEnabled
         bumpSharePreviewRevision()
 
-        let rulesByID = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
-        let savedIDs = Set(rulesByID.keys)
+        let savedIDs = Set(rules.map(\.id))
 
         for ruleID in Set(states.keys)
             .union(connections.keys)
             .union(completedFrameTimes.keys) where !savedIDs.contains(ruleID) {
             let oldKey = connections.removeValue(forKey: ruleID)
             tracker.unbind(regionID: ruleID)
-            detectionSignatures[ruleID] = nil
+            activeSpecifications[ruleID] = nil
             windowAvailability[ruleID] = nil
             lastTrackedWindowFrames[ruleID] = nil
             completedFrameTimes[ruleID] = nil
@@ -663,14 +662,10 @@ final class TextFollowCoordinator: ObservableObject {
             if let oldKey { removeUnusedSession(for: oldKey) }
         }
 
+        var activeByKey: [CaptureKey: [TextFollowProcessingSpecification]] = [:]
         for rule in rules {
-            guard rule.isEnabled else {
-                setState(.disabled, for: rule.id)
-                clearMatches(for: rule.id)
-                continue
-            }
-
-            guard masksEnabled, isStarted else {
+            guard rule.isEnabled, masksEnabled, isStarted else {
+                activeSpecifications[rule.id] = nil
                 setState(.disabled, for: rule.id)
                 clearMatches(for: rule.id)
                 continue
@@ -681,33 +676,31 @@ final class TextFollowCoordinator: ObservableObject {
                     removeUnusedSession(for: oldKey)
                 }
                 tracker.unbind(regionID: rule.id)
+                activeSpecifications[rule.id] = nil
                 lastTrackedWindowFrames[rule.id] = nil
                 setState(.reconnectRequired, for: rule.id)
                 clearMatches(for: rule.id)
                 continue
             }
 
-            let signature = TextFollowDetectionSignature(rule: rule)
-            if detectionSignatures[rule.id] != signature {
-                detectionSignatures[rule.id] = signature
-                setState(.scanning, for: rule.id)
+            do {
+                let previous = activeSpecifications[rule.id]
+                let specification = try TextFollowProcessingSpecification(rule: rule, reusing: previous)
+                if specification != previous {
+                    activeSpecifications[rule.id] = specification
+                    setState(.scanning, for: rule.id)
+                    clearMatches(for: rule.id)
+                }
+                activeByKey[key, default: []].append(specification)
+            } catch {
+                activeSpecifications[rule.id] = nil
+                setState(.failed, for: rule.id)
                 clearMatches(for: rule.id)
             }
         }
 
-        let activeByKey = Dictionary(grouping: rules.filter { rule in
-            rule.isEnabled && masksEnabled && isStarted && connections[rule.id] != nil
-        }) { connections[$0.id]! }
-
         for (key, session) in sessions {
-            let specifications = (activeByKey[key] ?? []).compactMap { rule -> TextFollowProcessingSpecification? in
-                do { return try TextFollowProcessingSpecification(rule: rule) }
-                catch {
-                    setState(.failed, for: rule.id)
-                    clearMatches(for: rule.id)
-                    return nil
-                }
-            }
+            let specifications = activeByKey[key] ?? []
             session.setActive(
                 specifications: specifications,
                 shouldCapture: !specifications.isEmpty
@@ -2402,45 +2395,28 @@ struct TextFollowCaptureConfigurationWatchdogCursor: Equatable, Sendable {
     }
 }
 
-private struct TextFollowDetectionSignature: Equatable {
-    let matchMode: TextMatchMode
-    let pattern: String
-    let windowAnchor: WindowAnchor
-    let padding: Double
-
-    init(rule: TextFollowRule) {
-        matchMode = rule.matchMode
-        pattern = rule.pattern
-        windowAnchor = rule.windowAnchor
-        padding = rule.padding
-    }
-}
-
-private struct TextFollowProcessingSpecification: @unchecked Sendable {
-    struct Fingerprint: Equatable, Sendable {
-        let ruleID: UUID
-        let matchMode: TextMatchMode
-        let pattern: String
-        let windowAnchor: WindowAnchor
-        let padding: Double
-    }
-
+/// The coordinator and capture worker must agree on what invalidates
+/// completed matches. Appearance is applied separately by the overlay.
+struct TextFollowProcessingSpecification: Equatable, Sendable {
     let ruleID: UUID
     let matcher: TextPatternMatcher
     let padding: Double
-    let fingerprint: Fingerprint
+    private let windowAnchor: WindowAnchor
 
-    init(rule: TextFollowRule) throws {
+    init(rule: TextFollowRule, reusing previous: Self? = nil) throws {
         ruleID = rule.id
-        matcher = try TextPatternMatcher(mode: rule.matchMode, pattern: rule.pattern)
         padding = rule.padding
-        fingerprint = Fingerprint(
-            ruleID: rule.id,
-            matchMode: rule.matchMode,
-            pattern: rule.pattern,
-            windowAnchor: rule.windowAnchor,
-            padding: rule.padding
-        )
+        windowAnchor = rule.windowAnchor
+        if let previous, previous.ruleID == rule.id, previous.matcher.input == rule.matchInput {
+            matcher = previous.matcher
+        } else {
+            matcher = try rule.makeMatcher()
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.ruleID == rhs.ruleID && lhs.padding == rhs.padding &&
+            lhs.windowAnchor == rhs.windowAnchor && lhs.matcher.input == rhs.matcher.input
     }
 }
 
@@ -2520,7 +2496,6 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
     private let stateLock = NSLock()
     private var generation: UInt64 = 0
     private var specifications: [TextFollowProcessingSpecification] = []
-    private var fingerprints: [TextFollowProcessingSpecification.Fingerprint] = []
     private var streamIdentifier: ObjectIdentifier?
     private var configuredOutputPixelSize: TextFollowCaptureSizePolicy.PixelSize
     private var configurationUpdateTargetPixelSize: TextFollowCaptureSizePolicy.PixelSize?
@@ -2649,15 +2624,13 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         specifications: [TextFollowProcessingSpecification],
         shouldCapture: Bool
     ) {
-        let ordered = specifications.sorted { $0.ruleID.uuidString < $1.ruleID.uuidString }
-        let newFingerprints = ordered.map(\.fingerprint)
+        let ordered = specifications.sorted { $0.ruleID < $1.ruleID }
         frameAssessmentPublicationLock.lock()
         stateLock.lock()
-        let changed = fingerprints != newFingerprints
+        let changed = self.specifications != ordered
         if changed {
             generation &+= 1
             self.specifications = ordered
-            fingerprints = newFingerprints
             failed = false
             // Retire the old callback identity atomically with its generation. Otherwise an old
             // stream can seed the new generation's fingerprint baseline before stopStream runs.
@@ -2727,7 +2700,6 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         stateLock.lock()
         generation &+= 1
         specifications = []
-        fingerprints = []
         streamIdentifier = nil
         streamStartupWatchdog.cancel()
         streamHeartbeat.cancel()
@@ -3670,8 +3642,8 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         let languageConfiguration = TextFollowRecognitionLanguagePolicy.configuration(
             for: input.specifications.map { specification in
                 (
-                    matchMode: specification.fingerprint.matchMode,
-                    pattern: specification.fingerprint.pattern
+                    matchMode: specification.matcher.mode,
+                    pattern: specification.matcher.pattern
                 )
             }
         )
@@ -3679,7 +3651,7 @@ private final class TextFollowCaptureSession: NSObject, SCStreamOutput, SCStream
         request.recognitionLanguages = languageConfiguration.recognitionLanguages
         request.minimumTextHeight = 0
         request.customWords = input.specifications.compactMap { specification in
-            specification.fingerprint.matchMode == .regex ? nil : specification.fingerprint.pattern
+            specification.matcher.mode == .regex ? nil : specification.matcher.pattern
         }.prefix(64).map { $0 }
 
         recognitionRequestLock.lock()

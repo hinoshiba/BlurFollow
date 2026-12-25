@@ -230,7 +230,7 @@ final class MaskStore: ObservableObject {
         guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
         var rule = rules[index]
         change(&rule)
-        guard rule != rules[index],
+        guard rule != rules[index] || rule.matchInput != rules[index].matchInput,
               (try? Self.validate(rule, previous: rules[index])) != nil else { return }
         rules[index] = rule
         isApplyingLiveCollectionUpdate = true
@@ -526,8 +526,7 @@ final class MaskStore: ObservableObject {
         // A visual edit can reuse the stored rule's pattern validation. Use
         // byte equality because length limits and regex syntax concern the
         // actual input. New, restored and exported rules always validate fully.
-        if let previous, previous.matchMode == rule.matchMode,
-           previous.pattern.utf8.elementsEqual(rule.pattern.utf8) { return }
+        if let previous, previous.matchInput == rule.matchInput { return }
         guard (try? TextPatternMatcher(rule: rule)) != nil else { throw SnapshotError.invalidMask }
     }
 
