@@ -1,9 +1,6 @@
 name: BlurFollow
 options:
   developmentLanguage: ja
-  knownRegions:
-    - ja
-    - en
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
@@ -28,6 +25,8 @@ targets:
   BlurFollow:
     type: application
     platform: macOS
+    # XcodeGen discovers the privacy manifest and ja/en tables here.
+    # Info.plist and entitlements are separate build inputs.
     sources:
       - path: BlurFollow
         excludes:
@@ -36,11 +35,6 @@ targets:
     dependencies:
       - sdk: StoreKit.framework
       - sdk: Vision.framework
-    resources:
-      - path: BlurFollow/Resources
-        excludes:
-          - Info.plist
-          - BlurFollow.entitlements
     postBuildScripts:
       - name: Embed OSS and provenance documents
         showEnvVars: false

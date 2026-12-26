@@ -108,18 +108,12 @@ done
 
 rg -q '^  developmentLanguage: ja$' "$ROOT_DIR/project.yml" \
     || fail "project.yml developmentLanguage must be ja."
-known_regions=$(sed -n '/^  knownRegions:/,/^  [^ -]/p' "$ROOT_DIR/project.yml")
-print -r -- "$known_regions" | rg -q '^    - ja$' || fail "project.yml knownRegions is missing ja."
-print -r -- "$known_regions" | rg -q '^    - en$' || fail "project.yml knownRegions is missing en."
 
-if [[ -f "$ROOT_DIR/BlurFollow.xcodeproj/project.pbxproj" ]]; then
-    rg -q 'developmentRegion = ja;' "$ROOT_DIR/BlurFollow.xcodeproj/project.pbxproj" \
-        || fail "Generated Xcode project developmentRegion is not ja. Run xcodegen generate."
-    project_regions=$(sed -n '/knownRegions = (/,+6p' "$ROOT_DIR/BlurFollow.xcodeproj/project.pbxproj")
-    print -r -- "$project_regions" | rg -q '^[[:space:]]+ja,' \
-        || fail "Generated Xcode project knownRegions is missing ja."
-    print -r -- "$project_regions" | rg -q '^[[:space:]]+en,' \
-        || fail "Generated Xcode project knownRegions is missing en."
+project="$ROOT_DIR/BlurFollow.xcodeproj/project.pbxproj"
+if [[ -f "$project" ]]; then
+    plutil -convert json -o - "$project" \
+        | jq -e -f "$ROOT_DIR/Scripts/check-xcode-resources.jq" >/dev/null \
+        || fail "Check the app's development region, ja/en tables, privacy manifest and assets. Run xcodegen generate."
 fi
 
 key_count=$(wc -l < "$TEMP_DIR/source.keys" | tr -d ' ')
